@@ -38,7 +38,7 @@ from quality_text import (  # noqa: F401  (re-exported: callers use quality.<nam
 from quality_words import (  # noqa: F401  (re-exported: callers use quality.<name>)
     OCR_CONFUSIONS, OCR_FINAL_L, DIGIT_WORD_LETTERS, english_words, SLANG, _known, _contractions,
     _ocr_candidates, fix_ocr_words, misread_names, SUFFIXES, HONORIFICS, SFX_SHAPE, SAME_CRY, SOUND_WORDS,
-    english_sound_effect, stray_cjk,
+    english_sound_effect, stray_cjk, unknown_words, ocr_words, words_to_keep,
 )
 from quality_translation import (  # noqa: F401  (re-exported: callers use quality.<name>)
     SPEECH_WORDS, run_together, spaced_words, reads_as_speech, FEMALE_EVIDENCE, FEMININE_SELF, NT, SOURCE_NEGATION,

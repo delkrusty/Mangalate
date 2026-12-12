@@ -11,6 +11,12 @@ internal data class WhatsNewRelease(val version: String?, val items: List<String
 internal object MangalateWhatsNew {
     val releases = listOf(
         WhatsNewRelease(
+            null,
+            listOf(
+                "O inglês dos balões é lido com menos erros antes de traduzir, principalmente palavras grudadas ou com uma letra trocada, e a tradução sai mais fiel.",
+            ),
+        ),
+        WhatsNewRelease(
             "0.7.3",
             listOf(
                 "Mangás com muito texto e balões pequenos: falas curtas que passavam batido agora são traduzidas, e falas lado a lado ou coladas não se misturam mais.",

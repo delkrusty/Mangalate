@@ -188,6 +188,105 @@ def fix_ocr_words(text, keep=()):
     return fixed, changed
 
 
+# Numbers and units are words of their own: "500", "3RD", "108CM", "20K", "3.67", "20%".
+_NUMBER = re.compile(r"\d+(?:[.,]\d+)?(?:ST|ND|RD|TH|K|CM|MM|KG|PM|AM|S|%)?")
+# Punctuation around a word; anything else inside it ("J/MA", "FIR(ST", "TO.GE") is part of it.
+# An opening bracket only leaves the start of a word and a closing one only its end: "ANYWAY(,"
+# is a letter read as a bracket, not a word.
+_AROUND = ".,!?;:\"'~…～-—–*♡♥♪☆★⁈⁉‼"
+_OPENING = "([{<«“‘"
+_CLOSING = ")]}>»”’"
+# The word list has abbreviations of two letters ("GE", "WT", "ST"): only these count as words.
+TWO_LETTER_WORDS = set("""am an as at be by do go he hi if in is it me my no of oh ok on or so to up us we
+ah eh uh ha ho hm oi ya yo ye ow ox ax ex id tv pc""".split())
+# How a character speaks, which no list knows and whose nearest word of the list would lose it: a
+# stutter ("B-BUT", "WH-WHAT"), a shout stretched over three of a letter ("NOOOO", "WHAAAT"; not
+# I or L, which the OCR also reads from strokes and from "!") and an honorific ("SENPAI", "KAI-KUN").
+_STUTTER = re.compile(r"([A-Z]{1,3})-(?:\1-)*\1")
+_STRETCHED = re.compile(r"([A-HJKM-Z])\1\1")
+
+
+def ocr_words(text):
+    """(word, known) for each word of an OCR reading: the text between spaces, stripped of the
+    punctuation around it.
+
+    Used to choose among the OCR's alternative readings of a line (engine_compat.better_reading).
+    known is True for the common two-letter words, slang, a word of the list or a name (a
+    possessive "'S" too) and a hyphenated word made of known parts ("TWENTY-YEAR-OLD"); None for
+    numbers, units and the words A, I and O, which say nothing either way (a stray mark reads
+    as "I" or "1" as easily as a letter does), and for a piece of a word broken across two lines
+    ("TERRI-", "-BLE"), a stutter, a stretched shout and an honorific ("B-BUT", "NOOOO",
+    "SENPAI"), which no list knows; False for the rest.  A digit or a sign among letters ("J0B",
+    "ST/LA") makes a word unknown.
+    """
+    common, names = english_words()
+    found = []
+    for token in str(text or "").replace("’", "'").split():
+        word = token.lstrip(_AROUND + _OPENING).rstrip(_AROUND + _CLOSING)
+        if not word:
+            continue
+        core = word.upper()
+        if not common:
+            known = False
+        elif _NUMBER.fullmatch(core) or core in ("A", "I", "O"):
+            known = None
+        else:
+            known = all(_known_part(part, common, names) for part in core.split("-"))
+            if not known and (_broken(token) or _spoken(core)):
+                known = None
+        found.append((word, known))
+    return found
+
+
+def words_to_keep(text):
+    """Words of an OCR reading that another reading may not change, upper case: those ocr_words
+    cannot judge, so nothing tells a change of them right.  Numbers of two or more signs ("19",
+    "3RD"; a lone figure is as often a letter, "1" for "I"), pieces of a word broken across two
+    lines, stutters, stretched shouts and honorifics."""
+    kept = []
+    for token in str(text or "").replace("’", "'").split():
+        core = token.lstrip(_AROUND + _OPENING).rstrip(_AROUND + _CLOSING).upper()
+        if core and ((_NUMBER.fullmatch(core) and len(core) > 1) or _broken(token) or _spoken(core)):
+            kept.append(core)
+    return kept
+
+
+def _spoken(core):
+    """A stutter, a stretched shout or an honorific (see _STUTTER), in upper case."""
+    parts = core.split("-")
+    return bool(_STUTTER.match(core) or _STRETCHED.search(core) or core.lower() in HONORIFICS
+                or any(part.lower() in HONORIFICS for part in parts[1:]))
+
+
+def _broken(token):
+    """A word that a hyphen ends or starts, beside the punctuation around it ("TERRI-", "-BLE?")."""
+    hyphens = "-—–"
+    core = token.strip(_AROUND.translate(str.maketrans("", "", hyphens)) + _OPENING + _CLOSING)
+    return core[:1] in hyphens or core[-1:] in hyphens
+
+
+def _known_part(part, common, names):
+    if part.endswith("'S") and len(part) > 3:
+        part = part[:-2]
+    letters = part.replace("'", "")
+    if not letters.isalpha():
+        return False
+    if "'" in part and _known(part, common, names):
+        return True  # "I'M", "WE'D"
+    if len(letters) == 1:
+        return letters in "AIO"
+    if len(letters) == 2:
+        return letters.lower() in TWO_LETTER_WORDS
+    return _known(part, common, names) or _known(letters, common, names)
+
+
+def unknown_words(text):
+    """Words of an OCR reading the word list does not know, in order (see ocr_words); empty when
+    the word list is missing, so no reading is preferred."""
+    common, _ = english_words()
+    return [word for word, known in ocr_words(text) if known is False] if common else []
+
+
 def misread_names(text, names):
     """Known names of several words the OCR may have read with one letter off.
 

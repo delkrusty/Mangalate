@@ -2157,6 +2157,147 @@ class LostLineTest(unittest.TestCase):
         self.assertEqual(long.text, "NOW TAKE")
 
 
+class OcrAlternativesTest(unittest.TestCase):
+    """The 48px OCR's alternative readings of a line (engine_compat.better_reading).
+
+    Corpus round (pb-limpo p5): a word read with one letter off ("IROM" for "IRON") was
+    translated as a name; the OCR's own beam search had the right word as its second reading.
+    """
+
+    def test_words_the_list_does_not_know(self):
+        from quality import unknown_words
+        self.assertEqual(unknown_words("THE DOOR IS MADE OF IROM!"), ["IROM"])
+        self.assertEqual(unknown_words("I'M 3RD... 500 YEN, 108CM, 20%! DON'T GO, A- O (HEY)"), [])
+        self.assertEqual(unknown_words("J0B... SHE'S PUTON"), ["J0B", "PUTON"])
+        self.assertEqual(unknown_words("VELMORA'S ANNA"), ["VELMORA'S"])   # a name the list lacks
+        self.assertEqual(unknown_words("ANYWAY(,"), ["ANYWAY("])          # a letter read as a bracket
+
+    def test_takes_the_reading_with_fewer_unknown_words_within_the_margin(self):
+        from engine_compat import better_reading, OCR_CHOICE_MARGIN
+        found = [("THE DOOR IS MADE OF IROM!", [], -0.4), ("THE DOOR IS MADE OF IRON!", [], -1.1)]
+        self.assertEqual(better_reading(found[0][0], found), 1)
+        unlikely = [found[0], (found[1][0], [], -0.4 - OCR_CHOICE_MARGIN - 0.1)]
+        self.assertIsNone(better_reading(found[0][0], unlikely))
+
+    def test_a_name_every_reading_shares_stays(self):
+        from engine_compat import better_reading
+        names = [("VELMORA TOKANE", [], -0.2), ("VELMORA TOKANE.", [], -0.9), ("VELMORA TOKAN3", [], -1.5)]
+        self.assertIsNone(better_reading("VELMORA TOKANE", names))
+        # ...while another word of the same line is fixed.
+        line = [("VELMORA'S DISCIPLNE", [], -0.3), ("VELMORA'S DISCIPLINE", [], -0.8)]
+        self.assertEqual(better_reading(line[0][0], line), 1)
+
+    def test_a_reading_of_known_words_is_kept(self):
+        from engine_compat import better_reading
+        self.assertIsNone(better_reading("WHAT KIND", [("WHAT KING", [], -0.1), ("WHAT KIND", [], -0.3)]))
+        self.assertIsNone(better_reading("FIME", []))
+
+    def test_numbers_and_lone_letters_count_neither_way(self):
+        from engine_compat import better_reading
+        # A sound effect read as a number, or a stray mark read as "I", is no better a reading.
+        self.assertIsNone(better_reading("GK", [("GK", [], -0.1), ("6K", [], -1.0)]))
+        self.assertIsNone(better_reading("BWAH-", [("BWAH-", [], -0.1), ("BWAH I", [], -1.0)]))
+        self.assertIsNone(better_reading("ANYWAYS,", [("ANYWAYS,", [], -0.1), ("ANYWAY(,", [], -0.9)]))
+        # A word still wins beside them.
+        found = [("ROOM 2O1, I THIMK", [], -0.2), ("ROOM 2O1, I THINK", [], -0.7)]
+        self.assertEqual(better_reading(found[0][0], found), 1)
+
+    def test_a_short_reading_stays(self):
+        from engine_compat import better_reading
+        # A stroke of the drawing read as one or two marks could come back a word.
+        self.assertIsNone(better_reading("m", [("m", [], -0.1), ("IT", [], -1.0)]))
+        self.assertIsNone(better_reading("/T", [("/T", [], -0.1), ("IT", [], -1.0)]))
+        self.assertEqual(better_reading("BU7", [("BU7", [], -0.1), ("BUT", [], -1.0)]), 1)
+
+    def test_only_the_first_reading_of_the_lines_chooses(self):
+        import contextlib
+        import types
+        from unittest import mock
+        import engine_compat
+
+        class Batch(list):
+            device = "cpu"
+        fake_torch = types.ModuleType("torch")
+        fake_torch.no_grad = contextlib.nullcontext
+        fake_torch.tensor = lambda data, device=None: list(data)
+        model = types.SimpleNamespace(dictionary=["<PAD>", "<S>", "</S>", "<SP>", "F", "I", "M", "E", "N"])
+        engine = [([4, 5, 6, 7, 2], 0.9, "fg", "bg", "fi", "bi")]          # "FIME"
+        calls = []
+
+        def alternatives(model, img, width, start_tok, end_tok, max_len):
+            calls.append(width)
+            return None, None, [("FIME", [4, 5, 6, 7, 2], -0.1), ("FINE", [4, 5, 8, 7, 2], -0.6)]
+        wrapped = engine_compat.choose_readings(lambda *args: list(engine))
+        with mock.patch.dict(sys.modules, {"torch": fake_torch}), \
+                mock.patch.object(engine_compat, "ocr_alternatives", alternatives), \
+                mock.patch.object(engine_compat, "_reading_colours", lambda *args: ("f", "b", "fi", "bi")):
+            self.assertEqual(wrapped(model, Batch([None]), [10]), engine)   # read again: as the engine read it
+            self.assertEqual(calls, [])
+            token = engine_compat._OCR_CHOOSING.set(True)
+            try:
+                (ids, prob, *_colours), = wrapped(model, Batch([None]), [10])
+            finally:
+                engine_compat._OCR_CHOOSING.reset(token)
+        self.assertEqual(([int(v) for v in ids], prob), ([4, 5, 8, 7, 2], 0.9))  # "FINE", the engine's confidence
+
+    def test_a_word_broken_across_lines_is_not_completed(self):
+        from engine_compat import better_reading
+        from quality import unknown_words
+        # "HORRI-" goes on in the next line ("-BLE"): no list knows the piece, and a short word
+        # put in its place would turn into another word (or a name) in the translation.
+        self.assertEqual(unknown_words("IT WAS HORRI- -BLE?"), [])
+        self.assertIsNone(better_reading("IT WAS HORRI-", [("IT WAS HORRI-", [], -0.2), ("IT WAS HORRID", [], -2.6)]))
+        # Beside another word that is fixed, the piece stays as read.
+        found = [("TIIE DOOR WAS HORRI-", [], -0.2), ("THE DOOR WAS HORRID", [], -0.6), ("THE DOOR WAS HORRI-", [], -1.0)]
+        self.assertEqual(better_reading(found[0][0], found), 2)
+
+    def test_how_a_character_speaks_stays(self):
+        from engine_compat import better_reading
+        from quality import ocr_words, unknown_words
+        # A stutter, a stretched shout and an honorific are no list's words, and the nearest word
+        # of the list would lose them ("B-BUT" -> "BUT", "NOOOO" -> "NO", "SENPAI" -> "SEN PAI").
+        self.assertEqual(unknown_words("B-BUT WH-WHAT... NOOOO! HYUNG, SENPAI, KAI-KUN"), [])
+        self.assertIsNone(better_reading("NOOOO!", [("NOOOO!", [], -0.1), ("NO!", [], -1.0)]))
+        found = [("B-BUT SENPAI, TIIS", [], -0.2), ("BUT SEN PAI, THIS", [], -0.6), ("B-BUT SENPAI, THIS", [], -0.9)]
+        self.assertEqual(better_reading(found[0][0], found), 2)
+        self.assertIsNone(better_reading(found[0][0], found[:2]))
+        # A word of the list said twice is still a word, and three I's or L's are as often strokes.
+        self.assertEqual(ocr_words("BYE-BYE"), [("BYE-BYE", True)])
+        self.assertEqual(unknown_words("TIIIS"), ["TIIIS"])
+
+    def test_numbers_stay_as_read(self):
+        from engine_compat import better_reading
+        # A number of two or more figures counts neither way, so the choice never changes it:
+        # "21" -> "2" would change the number in the translation.
+        found = [("ROOM 21 IS FIME", [], -0.2), ("ROOM 2 IS FINE", [], -0.6), ("ROOM 21 IS FINE", [], -1.0)]
+        self.assertEqual(better_reading(found[0][0], found), 2)
+        # A lone figure is as often a letter ("1" for "I").
+        found = [("1 THIMK SO", [], -0.2), ("I THINK SO", [], -0.9)]
+        self.assertEqual(better_reading(found[0][0], found), 1)
+
+    def test_a_line_in_capitals_takes_no_small_letter(self):
+        from engine_compat import better_reading
+        # An "l" for an "I" is the OCR mistaking a shape: the capitals of the speech stay.
+        self.assertIsNone(better_reading("FAII", [("FAII", [], -0.1), ("FAIl", [], -2.8), ("fail", [], -4.3)]))
+        # A line already read with small letters may take one.
+        self.assertEqual(better_reading("WELL, fiME", [("WELL, fiME", [], -1.2), ("WELL, finE", [], -1.7)]), 1)
+
+    def test_the_likelier_of_equally_good_readings_wins(self):
+        from engine_compat import better_reading
+        found = [("FIME AND IROM", [], -0.1), ("FINE AND IROM", [], -0.5), ("FIME AND IRON", [], -0.6),
+                 ("FINE AND IRON", [], -0.9)]
+        self.assertEqual(better_reading(found[0][0], found), 3)
+        self.assertEqual(better_reading(found[0][0], found[:3]), 1)
+
+    def test_known_readings_leave_the_engine_search_untouched(self):
+        from types import SimpleNamespace
+        from engine_compat import choose_readings
+        engine = [([4, 5, 2], 0.9, "fg", "bg", "fi", "bi")]
+        wrapped = choose_readings(lambda *args: list(engine))
+        model = SimpleNamespace(dictionary=["<PAD>", "<S>", "</S>", "<SP>", "H", "I"])
+        self.assertEqual(wrapped(model, None, [10]), engine)
+
+
 class OcrRescueTest(unittest.TestCase):
     """A line dropped by the OCR threshold inside a paragraph is read again (TBATE 236 p6)."""
 

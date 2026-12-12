@@ -2068,6 +2068,173 @@ async def read_arcs(self, config, ctx, lost):
     return found
 
 
+# OCR alternatives --------------------------------------------------------------
+# The 48px OCR follows five readings of each line at once (a beam search) and keeps the likeliest.
+# A line whose reading has a word the list does not know (quality.unknown_words) is searched again
+# keeping every reading that ends, and one with fewer unknown words is taken when the OCR found it
+# almost as likely: the image chooses between the letters it shows ambiguously ("IROM"/"IRON" at the
+# end of a line), the word list only breaks the tie.  A name every reading reads the same is kept.
+# Only the first reading of the page's lines chooses: the readings again (halo, sideways and stacked,
+# rescued lines) pick among their own tries by the text, and keep the engine's.
+OCR_CHOICE_MARGIN = 6.0      # natural-log units: an alternative at most e^6 (about 400) times less likely; at 8 right words turn into others
+OCR_CHOICE_BEAMS = 5         # readings followed at once, as the engine does
+OCR_CHOICE_READINGS = 12     # finished readings compared at most per line
+OCR_CHOICE_MIN_CHARS = 3     # letters and digits: a shorter reading is a mark as often as a word (a stroke of the drawing came back "IT")
+_OCR_CHOOSING = contextvars.ContextVar("mangalate_ocr_choosing", default=False)
+
+
+def _token_text(dictionary, ids, end_tok):
+    out = []
+    for i in ids:
+        ch = dictionary[int(i)]
+        if int(i) == end_tok or ch == "</S>":
+            break
+        if ch != "<S>":
+            out.append(" " if ch == "<SP>" else ch)
+    return "".join(out)
+
+
+def ocr_alternatives(model, img, width, start_tok=1, end_tok=2, beams=OCR_CHOICE_BEAMS,
+                     max_len=255, margin=OCR_CHOICE_MARGIN, readings=OCR_CHOICE_READINGS):
+    """(memory, mask, [(text, token ids ending in end_tok, log-probability)...] likeliest first)
+    for one line of the 48px OCR (`img` as the engine batches it, padded, of shape 1x3x48xW).
+
+    Unlike the engine's batch search, each reading keeps its own decoder history, and a reading
+    that ends leaves the beam for the next one instead of filling it with copies of itself.
+    """
+    import einops
+    import torch
+    memory = einops.rearrange(model.backbone(img), "N C 1 W -> N W C")
+    mask = torch.zeros(1, memory.size(1), dtype=torch.bool, device=img.device)
+    mask[0, (width + 3) // 4 + 2:] = True
+    memory = model.encoders(memory, mask)
+    size = len(model.decoders) + 1
+    cache = torch.zeros(1, size, max_len, model.embd.embedding_dim, device=img.device)
+    alive = [([start_tok], 0.0)]
+    done = []
+    for step in range(max_len - 1):
+        count = len(alive)
+        last = torch.tensor([[seq[-1]] for seq, _ in alive], device=img.device)
+        decoded, cache = model.decoders(model.embd(last), cache, memory.repeat(count, 1, 1),
+                                        mask.repeat(count, 1), step)
+        logp = model.pred(model.pred1(decoded)).log_softmax(-1)
+        values, index = torch.topk(logp, beams, dim=1)
+        options = sorted(((score + float(values[j, t]), j, int(index[j, t]))
+                          for j, (_, score) in enumerate(alive) for t in range(beams)), reverse=True)
+        kept, parents = [], []
+        for score, j, token in options:
+            if len(kept) >= beams:
+                break
+            if done and score < done[0][1] - margin:
+                break  # scores only fall: nothing below this can come within the margin
+            if token == end_tok:
+                done.append((alive[j][0][1:] + [token], score))
+                done.sort(key=lambda d: -d[1])
+                continue
+            kept.append((alive[j][0] + [token], score))
+            parents.append(j)
+        if len(done) >= readings or not kept:
+            break
+        cache = cache[torch.tensor(parents, device=img.device)]
+        alive = kept
+    texts = {}
+    for ids, score in done:
+        text = _token_text(model.dictionary, ids, end_tok)
+        if text not in texts:
+            texts[text] = (ids, score)
+    return memory, mask, [(t, ids, score) for t, (ids, score) in texts.items()]
+
+
+def _reading_colours(model, memory, mask, ids, start_tok, max_len):
+    """The engine's colour predictions along a chosen reading, step by step as in its search."""
+    import torch
+    cache = torch.zeros(1, len(model.decoders) + 1, max_len, model.embd.embedding_dim, device=memory.device)
+    inputs = [start_tok] + list(ids[:-1])
+    for step, token in enumerate(inputs):
+        _, cache = model.decoders(model.embd(torch.tensor([[token]], device=memory.device)), cache, memory, mask, step)
+    feats = model.color_pred1(cache[0, -1].unsqueeze(0))
+    return (model.color_pred_fg(feats)[0], model.color_pred_bg(feats)[0],
+            model.color_pred_fg_ind(feats)[0], model.color_pred_bg_ind(feats)[0])
+
+
+def better_reading(text, found, margin=OCR_CHOICE_MARGIN):
+    """Index in `found` ([(text, ids, log-probability)...], likeliest first) of the reading to
+    take instead of the engine's `text`, or None.  A reading wins with more words the list knows
+    and no more it does not know (quality.ocr_words), among those at most `margin` below the
+    likeliest; the most known words first, then the fewest unknown, then the likelier.  A reading
+    that only drops words ("VELMORA ANNA" -> "ANNA") knows no more words and never wins, and
+    numbers and the words A, I and O count neither way ("GK" -> "6K" and "BWAH-" -> "BWAH I"
+    do not win).  A reading of fewer than OCR_CHOICE_MIN_CHARS letters and digits stays, and a
+    line read all in capitals takes no reading with a small letter: there the small letter is the
+    OCR mistaking a shape ("SOUI" -> "SOUl" or "soul" would lose the capitals).  A reading that
+    changes a number, a broken piece of a word, a stutter, a stretched shout or an honorific of
+    the engine's (quality.words_to_keep: "19" -> "1", "PA-" -> "PAT", "B-BUT" -> "BUT",
+    "SENPAI" -> "SEN PAI") never wins: nothing tells that change right."""
+    from collections import Counter
+    from quality import ocr_words, words_to_keep
+
+    def counts(reading):
+        words = ocr_words(reading)
+        return sum(ok is True for _, ok in words), sum(ok is False for _, ok in words)
+    if sum(ch.isalnum() for ch in str(text)) < OCR_CHOICE_MIN_CHARS:
+        return None
+    known, unknown = counts(text)
+    if not unknown or not found:
+        return None
+    capitals = not any(ch.islower() for ch in str(text))
+    keep = Counter(words_to_keep(text))
+    best, best_key = None, (known, -unknown)
+    for k, (alt, _ids, score) in enumerate(found):
+        if score < found[0][2] - margin:
+            break
+        if capitals and any(ch.islower() for ch in alt):
+            continue
+        if keep - Counter(word.upper() for word, _ in ocr_words(alt)):
+            continue
+        alt_known, alt_unknown = counts(alt)
+        if alt_known > known and alt_unknown <= unknown and (alt_known, -alt_unknown) > best_key:
+            best, best_key = k, (alt_known, -alt_unknown)
+    return best
+
+
+def choose_readings(original):
+    """Wrap the 48px OCR's batch search (OCR.infer_beam_batch_tensor) with OCR_CHOICE_MARGIN.
+
+    The confidence of the engine's own reading is kept, so the lines kept or dropped by it stay
+    the same.  Only inside the page's first reading of its lines (rescue_ocr sets _OCR_CHOOSING).
+    """
+    def infer(self, img, img_widths, beams_k=5, start_tok=1, end_tok=2, pad_tok=0,
+              max_finished_hypos=2, max_seq_length=384):
+        result = list(original(self, img, img_widths, beams_k, start_tok, end_tok, pad_tok,
+                               max_finished_hypos, max_seq_length))
+        if not _OCR_CHOOSING.get():
+            return result
+        try:
+            import torch
+            from quality import unknown_words
+            changed = 0
+            with torch.no_grad():
+                for i, (ids, prob, *_colours) in enumerate(result):
+                    text = _token_text(self.dictionary, ids, end_tok)
+                    if not unknown_words(text):
+                        continue
+                    memory, mask, found = ocr_alternatives(self, img[i:i + 1], img_widths[i], start_tok, end_tok,
+                                                           max_len=max_seq_length)
+                    pick = better_reading(text, found)
+                    if pick is None:
+                        continue
+                    best = found[pick][1]
+                    colours = _reading_colours(self, memory, mask, best, start_tok, max_seq_length)
+                    result[i] = (torch.tensor(best, device=img.device), prob, *colours)
+                    changed += 1
+            if changed:
+                print(f"OCR alternatives: {changed} line(s) read with fewer unknown words", flush=True)
+        except Exception as exc:  # the engine's own readings stay
+            print(f"OCR alternatives skipped: {type(exc).__name__}", flush=True)
+        return result
+    return infer
+
+
 def rescue_ocr(original_ocr):
     """Read again, with a lower threshold, lines the OCR dropped inside a paragraph.
 
@@ -2090,7 +2257,11 @@ def rescue_ocr(original_ocr):
         except Exception as exc:  # the engine's reading stays
             print(f"Sideways reading skipped: {type(exc).__name__}", flush=True)
             turned = {}
-        result = await original_ocr(self, config, ctx)
+        choosing = _OCR_CHOOSING.set(True)
+        try:
+            result = await original_ocr(self, config, ctx)
+        finally:
+            _OCR_CHOOSING.reset(choosing)
         if white:
             # The surer reading of each haloed line; one the OCR dropped on the page is kept when
             # read on white as surely as the OCR keeps a line.
@@ -2541,6 +2712,11 @@ def apply_compatibility():
             MangaTranslator._run_textline_merge = classify_regions(MangaTranslator._run_textline_merge)
             MangaTranslator._run_mask_refinement = refine_mask_consistently
             MangaTranslator._run_ocr = rescue_ocr(MangaTranslator._run_ocr)
+            try:
+                from manga_translator.ocr.model_48px import OCR as Ocr48
+                Ocr48.infer_beam_batch_tensor = choose_readings(Ocr48.infer_beam_batch_tensor)
+            except Exception as error:  # the engine's own readings; the hooks below still go in
+                print(f"OCR alternatives off: {type(error).__name__}", flush=True)
             MangaTranslator._run_text_rendering = keep_clean_copy(MangaTranslator._run_text_rendering)
             MangaTranslator._run_detection = repair_textlines(detection_fallback(MangaTranslator._run_detection))
             from manga_translator.rendering import text_render
