@@ -221,5 +221,165 @@ class Corpus(unittest.TestCase):
                 load_corpus(path)
 
 
+def key_entry(box, text, kind="balao"):
+    return {"caixa": box, "texto": text, "tipo": kind}
+
+
+def ocr_row(number, box, ocr, texto=None):
+    row = {"regiao": number, "estado": "traduzida", "caixa": box, "linhas": [], "ocr": ocr}
+    if texto is not None:
+        row["texto"] = texto
+    return row
+
+
+def build_ocr_round(folder, rows, borrowed=0, name="0001"):
+    """A round of one stretch as batch.py --ocr-only writes it, page rows borrowed above."""
+    page = art_page()
+    write(folder / "originals" / f"{name}.png", page)
+    above = RNG.integers(0, 255, (borrowed, page.shape[1], 3), dtype=np.uint8)
+    diag = folder / "diagnostico" / name
+    write(diag / "1-original.png", np.concatenate([above, page]) if borrowed else page)
+    shifted = [dict(r, caixa=[r["caixa"][0], r["caixa"][1] + borrowed, r["caixa"][2], r["caixa"][3] + borrowed])
+               for r in rows]
+    (diag / "regioes.json").write_text(json.dumps(shifted), encoding="utf-8")
+    (folder / "review.json").write_text(json.dumps([{"page": f"{name}.png", "status": "review"}]), encoding="utf-8")
+
+
+class OcrText(unittest.TestCase):
+    def test_punctuation_case_apostrophes_and_broken_words_do_not_count(self):
+        self.assertEqual(avaliacao.ocr_normal("Today's  ACTIVITIES!?"), "TODAYS ACTIVITIES")
+        self.assertEqual(avaliacao.ocr_normal("SECRE- TARY"), "SECRETARY")
+        self.assertEqual(avaliacao.ocr_normal("TWENTY-YEAR-OLD"), "TWENTY YEAR OLD")
+        self.assertEqual(avaliacao.ocr_normal("NAÏVE ♥ …"), "NAIVE")
+        self.assertEqual(avaliacao.ocr_normal("WHAT 15 IT"), "WHAT 15 IT")   # a digit for a letter is an error
+
+    def test_edit_distance_on_letters_and_words(self):
+        self.assertEqual(avaliacao.edit_distance("IRON", "IROM"), 1)
+        self.assertEqual(avaliacao.edit_distance("MIDDLE", "MDDLE"), 1)
+        self.assertEqual(avaliacao.edit_distance(["IRON", "DOOR"], ["IROM", "DOOR"]), 1)
+        self.assertEqual(avaliacao.edit_distance("", "ABC"), 3)
+
+    def test_word_changes_pair_the_misread_words(self):
+        self.assertEqual(avaliacao.word_changes("THE IRON DOOR".split(), "THE IROM DOOR".split()), [("IRON", "IROM")])
+        self.assertEqual(avaliacao.word_changes("PUT ON NOW".split(), "PUTON NOW".split()),
+                         [("PUT", ""), ("ON", "PUTON")])
+        self.assertEqual(avaliacao.word_changes("GO".split(), "GO GO".split()), [("", "GO")])
+
+
+class OcrAgainstKey(unittest.TestCase):
+    def test_region_inside_an_entry_is_scored(self):
+        entries = [key_entry([100, 100, 200, 200], "THE IRON DOOR!")]
+        scored, loose = avaliacao.score_ocr_page(entries, [ocr_row(1, [110, 110, 190, 190], "THE IROM DOOR")], 0, "ocr")
+        self.assertEqual(loose, [])
+        (item,) = scored
+        self.assertEqual((item["estado"], item["letras"], item["erros_letras"]), ("lida", 11, 1))
+        self.assertEqual((item["palavras"], item["erros_palavras"]), (3, 1))
+        self.assertEqual(item["trocas"], [["IRON", "IROM"]])
+
+    def test_letter_size_is_measured_or_estimated_from_the_key_box(self):
+        entries = [key_entry([100, 100, 200, 130], "SMALL TALK"),
+                   key_entry([300, 100, 400, 120], "HELLO"),    # lost: 0.77 * sqrt(100 * 20 / 5) = 15.4
+                   key_entry([100, 400, 300, 460], "GO")]       # left on the art, not lettered
+        small = dict(ocr_row(1, [100, 100, 200, 130], "SMALL TALK"), letra={"tamanho": 14, "original": 10.0})
+        art = dict(ocr_row(2, [100, 400, 300, 460], "GO"), estado="original_preservada")
+        scored, _ = avaliacao.score_ocr_page(entries, [small, art], 0, "ocr")
+        self.assertEqual([(x["letra"], x["letra_fonte"], x["tamanho"]) for x in scored],
+                         [(10.0, "medida", "pequena"), (15.4, "estimada", "media"), (59.6, "estimada", "grande")])
+        self.assertEqual(avaliacao.letter_band(avaliacao.KEY_LETTER_SMALL), "media")
+        self.assertEqual(avaliacao.letter_band(avaliacao.KEY_LETTER_LARGE), "grande")
+
+    def test_split_bubble_is_read_in_the_order_that_fits(self):
+        # One bubble the engine split in two regions, the lower one listed first.
+        entries = [key_entry([100, 100, 200, 300], "WHA- BUT WHY?")]
+        rows = [ocr_row(1, [100, 210, 200, 290], "WHY?"), ocr_row(2, [100, 100, 200, 190], "WHA- BUT")]
+        (item,), _ = avaliacao.score_ocr_page(entries, rows, 0, "ocr")
+        self.assertEqual((item["erros_letras"], item["leitura"]), (0, "WHABUT WHY"))
+
+    def test_lost_joined_and_extra(self):
+        entries = [key_entry([0, 0, 100, 50], "FIRST"), key_entry([0, 60, 100, 110], "SECOND"),
+                   key_entry([300, 300, 400, 350], "NOBODY READ ME"), key_entry([500, 0, 560, 200], "", "japones"),
+                   key_entry([500, 300, 560, 350], "BOOM", "som")]
+        rows = [ocr_row(1, [0, 0, 100, 110], "FIRST SECOND"),       # two bubbles merged in one region
+                ocr_row(2, [505, 10, 555, 190], "でっか"),            # Japanese, not asked for
+                ocr_row(3, [700, 700, 760, 720], "J0B"),              # read on the drawing: an extra
+                ocr_row(4, [800, 0, 820, 20], "♥")]                   # no letters: not counted
+        scored, loose = avaliacao.score_ocr_page(entries, rows, 0, "ocr")
+        states = {x["texto"]: x["estado"] for x in scored}
+        self.assertEqual(states, {"FIRST": "lida", "SECOND": "juntada", "NOBODY READ ME": "perdida", "BOOM": "perdida"})
+        self.assertEqual(loose, [{"regiao": 3, "texto": "J0B"}])
+        totals = avaliacao.ocr_totals(scored, len(loose))
+        self.assertEqual((totals["perdidas"], totals["juntadas"], totals["fora_do_gabarito"]), (1, 1, 1))  # BOOM is a sound
+
+    def test_round_against_key_with_borrowed_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "teste-curto" / "ocr-1"
+            build_ocr_round(root / "manga", [ocr_row(1, BOX, "WHAT 15 IT", "WHAT IS IT")], borrowed=90)
+            key = Path(tmp) / "teste" / "gabarito.json"
+            key.parent.mkdir()
+            key.write_text(json.dumps({"paginas": {"manga/0001": [key_entry(BOX, "WHAT IS IT?")],
+                                                   "manga/0002": [key_entry(BOX, "MISSING PAGE")]}}))
+            after = avaliacao.score_ocr(root)                       # key found next to teste-curto/
+            raw = avaliacao.score_ocr(root, key, "ocr")
+        self.assertEqual(after["campo"], "texto")
+        self.assertEqual(after["total"]["erros_letras"], 0)
+        self.assertEqual((raw["total"]["erros_letras"], raw["total"]["erros_palavras"]), (2, 1))   # I->1, S->5
+        self.assertEqual(raw["trechos"]["manga"]["cer"], round(2 / 8, 4))
+        self.assertEqual(raw["sem_rodada"], ["manga/0002"])
+        self.assertEqual(set(after["tamanhos"]), {"pequena", "media", "grande"})
+        self.assertEqual(sum(t["falas"] for t in after["tamanhos"].values()), after["total"]["falas"])
+        self.assertIn("## Por tamanho da letra", avaliacao.ocr_md(after))
+
+    def test_old_rounds_without_text_field_use_the_reading(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "r"
+            build_ocr_round(root / "manga", [ocr_row(1, BOX, "HELLO")])
+            key = Path(tmp) / "k.json"
+            key.write_text(json.dumps({"paginas": {"manga/0001": [key_entry(BOX, "HELLO")]}}))
+            self.assertEqual(avaliacao.score_ocr(root, key)["campo"], "ocr")
+
+    def test_comparison_lists_changed_readings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            key = Path(tmp) / "k.json"
+            key.write_text(json.dumps({"paginas": {"manga/0001": [key_entry([0, 0, 100, 50], "IRON DOOR"),
+                                                                  key_entry([0, 60, 100, 110], "FINE")]}}))
+            build_ocr_round(Path(tmp) / "a" / "manga", [ocr_row(1, [0, 0, 100, 50], "IROM DOOR"),
+                                                        ocr_row(2, [0, 60, 100, 110], "FINE")])
+            build_ocr_round(Path(tmp) / "b" / "manga", [ocr_row(1, [0, 0, 100, 50], "IRON DOOR"),
+                                                        ocr_row(2, [0, 60, 100, 110], "FIME")])
+            diff = avaliacao.compare_ocr(avaliacao.score_ocr(Path(tmp) / "a", key), avaliacao.score_ocr(Path(tmp) / "b", key))
+        self.assertEqual([(c["antes"], c["depois"], c["delta"]) for c in diff["mudaram"]],
+                         [("IROM DOOR", "IRON DOOR", -1), ("FINE", "FIME", 1)])
+        self.assertEqual([c["depois"] for c in diff["piorou"]], ["FIME"])
+        self.assertIn("| manga |", avaliacao.compare_ocr_md(diff, "a", "b"))
+
+
+class OcrOnlyRound(unittest.TestCase):
+    def test_round_command_stops_after_the_ocr(self):
+        item = {"id": "pb-1", "capitulo": "cap.cbz", "paginas": "1"}
+        (_, command), = corpus_commands([item], "ocr-1", workdir=Path("/srv"), ocr_only=True)
+        self.assertEqual(command[-1], "--ocr-only")
+        (_, full), = corpus_commands([item], "base", workdir=Path("/srv"))
+        self.assertNotIn("--ocr-only", full)
+
+    def test_batch_stops_where_the_translation_starts(self):
+        import asyncio
+        import importlib.util
+        from types import SimpleNamespace
+        spec = importlib.util.spec_from_file_location("batch", Path(avaliacao.__file__).parent / "colab" / "batch.py")
+        batch = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(batch)
+
+        class Engine:
+            async def _run_text_translation(self, config, ctx):
+                raise AssertionError("the AI must not be called")
+        config = {"translator": {"translator": "custom_openai"}, "inpainter": {"inpainter": "lama_large"}}
+        batch.stop_after_reading(Engine, config)
+        self.assertEqual((config["translator"]["translator"], config["inpainter"]["inpainter"]), ("none", "none"))
+        region = SimpleNamespace(text="WHAT IS IT")
+        ctx = SimpleNamespace(text_regions=[region])
+        self.assertEqual(asyncio.run(Engine()._run_text_translation(None, ctx)), [])
+        self.assertEqual((ctx.mangalate_read, region.mangalate_sent), ([region], "WHAT IS IT"))
+
+
 if __name__ == "__main__":
     unittest.main()

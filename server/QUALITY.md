@@ -59,3 +59,14 @@ py avaliacao.py comparar teste-curto/<antes> teste-curto/<depois>
 | `letra_pequena` | Tradução com maiúsculas abaixo de 70% das maiúsculas originais |
 
 Os números apontam as páginas a abrir; não substituem olhar a página inteira. Uma métrica que acusa algo que, olhando, está bom é um defeito da métrica: anote o caso e ajuste a métrica numa mudança própria.
+
+### Nota do OCR
+
+O gabarito (`server/teste/gabarito.json`, só no PC, nunca no git) tem o texto em inglês de cada página do corpus, transcrito olhando a imagem, com a caixa em coordenadas da página e o tipo: `balao`, `legenda`, `arte`, `nota` (nota do tradutor, ficha de personagem), `som` e `japones` (não se pede ao motor). Com ele, o OCR é medido sem gastar cota:
+
+```powershell
+py avaliacao.py rodar --rodada ocr-<commit> --so-ocr --imagem mangalate-translator-cpu:<nome>
+py avaliacao.py ocr teste-curto/ocr-<commit> --antes teste-curto/ocr-<outro>
+```
+
+`--so-ocr` passa `--ocr-only` ao `batch.py`: detecção, OCR e a decisão de balão ou arte rodam como sempre, e a página para onde a tradução começaria (nenhuma IA é chamada, nada é limpo nem desenhado). Cada região vai para a fala do gabarito com que divide mais da menor das duas caixas (pelo menos metade). `ocr` grava `ocr.json` e `ocr.md` com, por trecho, por tipo e por tamanho da letra: letras erradas (sem contar espaços, maiúsculas, pontuação e apóstrofos), palavras erradas, falas perdidas (nenhuma região, fora sons) e juntadas (lidas dentro da região de outra fala), regiões fora do gabarito, as palavras trocadas e as falas com mais erro. Com `--antes`, grava `ocr-comparacao.md` com a tabela antes e depois e cada fala cuja leitura mudou, e termina com código 1 se alguma piorou. O campo medido é o texto que vai para a IA, depois das correções de palavras. O tamanho é a altura das maiúsculas do original (`letra.original` das regiões): pequena abaixo de 14 px, média de 14 a 24 px e grande de 24 px para cima; numa fala sem medida (perdida, juntada ou deixada na arte), ele é estimado pela caixa do gabarito.
