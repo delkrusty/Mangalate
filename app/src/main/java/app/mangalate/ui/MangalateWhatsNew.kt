@@ -15,6 +15,7 @@ internal object MangalateWhatsNew {
             listOf(
                 "O inglês dos balões é lido com menos erros antes de traduzir, principalmente palavras grudadas ou com uma letra trocada, e a tradução sai mais fiel.",
                 "Janelas de sistema e legendas com letra clara não saem mais com a mesma frase repetida.",
+                "Títulos e termos das janelas de jogo escritos com palavras comuns do inglês são traduzidos com mais frequência.",
             ),
         ),
         WhatsNewRelease(

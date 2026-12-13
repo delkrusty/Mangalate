@@ -113,6 +113,10 @@ class MemoryTest(unittest.TestCase):
         kept = accept_terms([("INCARNATION", "Encarnação"), ("STATIONS", "estações"), ("CONSTELLATIONS", "Constelações"),
                              ("SEBASTION", "Sebastion"), ("DIMENSION", "Dimensão")], page)
         self.assertEqual([t for _, t in kept], ["Encarnação", "estações", "Constelações", "Sebastion", "Dimensão"])
+        # Kept in English, the noun is no name: listed as a title, it spread the English word over
+        # the next pages.  A name that is no word of the list stays.
+        self.assertEqual(accept_terms([("CONSTELLATIONS", "Constellations"), ("INCARNATION", "Incarnation"),
+                                       ("SEBASTION", "Sebastion")], page), [("SEBASTION", "Sebastion")])
         # Longer terms and other words keep the old rule.
         self.assertEqual(accept_terms([("STAT RESTRICTION", "limite de atributos"), ("STATS", "atributos")],
                                       "THE STAT RESTRICTION. STATS"),

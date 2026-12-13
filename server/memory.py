@@ -45,7 +45,9 @@ TERMS_INSTRUCTION = (
     "people, but also places, ranks, titles, labels of a game or status system, magic or power systems, "
     "techniques, items, creatures and organizations a reader expects to stay the same, for example "
     "\"<|termos|>GREY=Grey; MANA CORE=núcleo de mana; SKY PALACE=Palácio Celeste\". Write SOURCE "
-    "exactly as in the text. Use the glossary's translation when a term is already in it. After a "
+    "exactly as in the text. A term made of ordinary English words gets its Portuguese translation, "
+    "never the English word copied; a person's name stays as it is. Use the glossary's translation "
+    "when a term is already in it. After a "
     "person's name add (m) for a man or boy and (f) for a woman or girl when this page or the "
     "previous ones show it (a pronoun, a title, how others address them): \"ARTHUR=Arthur (m); "
     "ELLIE=Ellie (f)\". Omit the line when the page has no such term; never put it inside a bubble."
@@ -85,15 +87,21 @@ def split_terms(content):
 
 # An English noun in -tion/-sion is a Portuguese noun in -ção/-são: one word listed as something else
 # ("INCARNATION=encarnado", Manhwa teste) is a participle or an adjective, and spread "seu encarnado"
-# over the chapter.  A name kept as it is ("SEBASTION") is no translation of the noun.
+# over the chapter.  Kept as it is, it is a name ("SEBASTION") unless the word list has the noun:
+# "CONSTELLATION=Constellation", listed as a title, spread the English word to the next page.
 TION_SOURCE = re.compile(r"^[A-Za-z]+[TS]IONS?$", re.I)
 TION_TARGET = re.compile(r"(?:ção|são|ções|sões)$", re.I)
 
 
 def wrong_noun(source, target):
     source, target = source.strip(), target.strip()
-    return (bool(TION_SOURCE.match(source)) and " " not in target and not TION_TARGET.search(target)
-            and normalize(source) != normalize(target))
+    if not TION_SOURCE.match(source) or " " in target or TION_TARGET.search(target):
+        return False
+    if normalize(source) != normalize(target):
+        return True
+    from quality_words import english_words
+    common, names = english_words()
+    return source.lower() in common and source.lower() not in names
 
 
 def accept_terms(terms, page_text, pinned=()):
