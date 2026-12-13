@@ -1151,7 +1151,12 @@ def repair_textlines(original_detect):
         # (Manga teste 2 p8: "SOME- / -WHERE?" beside "ARE YOU ALRIGHT?" turned).
         from quality import without_columns
         seen = without_columns(seen, [_box(line.pts) for i, line in enumerate(textlines) if i not in set(horizontal)])
-        repaired, changes = repair_lines(seen.astype(np.uint8) * 255, boxes, gray, rebuild)
+        # The boxes of a tilted paragraph's lines lie over each other like a line and its glow: they
+        # are one line only when they overlap as boxes of one line do (quality._same_box).
+        from quality import line_tilt
+        slanted = {k: np.asarray(textlines[i].pts).reshape(4, 2).tolist() for k, i in enumerate(horizontal)
+                   if abs(line_tilt([textlines[i].pts]) or 0.0) > TILT_KEPT}
+        repaired, changes = repair_lines(seen.astype(np.uint8) * 255, boxes, gray, rebuild, slanted)
         # A box the detector called vertical but about as tall as wide may hold short lines of a
         # narrow bubble ("CON- / DOMS / ?!", Grand Blue 106 p22).  It is tried on its own: when it
         # splits into lines, they replace it; otherwise it stays as it was and changes nothing around
@@ -1163,7 +1168,7 @@ def repair_textlines(original_detect):
                 continue
             box = _box(line.pts)
             try:
-                trial, trial_changes = repair_lines(seen.astype(np.uint8) * 255, boxes + [box], gray, rebuild)
+                trial, trial_changes = repair_lines(seen.astype(np.uint8) * 255, boxes + [box], gray, rebuild, slanted)
             except Exception as exc:  # the vertical box stays as it was
                 print(f"Square box check skipped: {type(exc).__name__}", flush=True)
                 continue

@@ -14,6 +14,7 @@ internal object MangalateWhatsNew {
             null,
             listOf(
                 "O inglês dos balões é lido com menos erros antes de traduzir, principalmente palavras grudadas ou com uma letra trocada, e a tradução sai mais fiel.",
+                "Janelas de sistema e legendas com letra clara não saem mais com a mesma frase repetida.",
             ),
         ),
         WhatsNewRelease(

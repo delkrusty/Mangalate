@@ -2077,6 +2077,81 @@ class LostLineTest(unittest.TestCase):
             self.assertEqual(len(boxes), 1, repaired)
             self.assertGreaterEqual(boxes[0][2], 100 + w - 2, boxes)      # the end of the word is in
 
+    def test_a_line_boxed_again_with_its_glow_is_one_line(self):
+        # Corpus round (system windows with glowing letters): a second box of the line, wider and
+        # a third taller for the glow under the letters, overlapped the first less than SAME_BOX,
+        # and every line of the window was read twice ("CLOSE CALL. CLOSE CALL,").
+        mask = np.zeros((300, 400), np.uint8)
+        cv2.putText(mask, "CLOSE CALL", (100, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.9, 255, 2)
+        (w, h), _ = cv2.getTextSize("CLOSE CALL", cv2.FONT_HERSHEY_SIMPLEX, 0.9, 2)
+        mask[124:131, 96:104 + w] = 255                                   # the glow under the letters
+        lines = [(20, 20, 380, 44), (20, 240, 380, 264)]
+        tight, glow = (100, 120 - h - 2, 100 + w, 123), (94, 120 - h - 4, 106 + w, 132)
+        for order in ([tight, glow], [glow, tight]):
+            repaired, _ = repair_lines(mask, lines + order)
+            boxes = [b for b, _ in repaired if 60 < b[1] < 200]
+            self.assertEqual(len(boxes), 1, repaired)
+            self.assertLessEqual(boxes[0][0], 100, boxes)                 # the whole line is in
+            self.assertGreaterEqual(boxes[0][2], 100 + w, boxes)
+
+    def test_a_word_boxed_again_inside_its_line_is_one_line(self):
+        # Corpus round: the box of the last word lay inside the box of its whole line, a little
+        # lower, and the word was read twice.
+        self.assertTrue(quality._same_box((100, 100, 244, 123), (182, 107, 238, 124)))
+        # Two words side by side on a row are not one inside the other.
+        self.assertFalse(quality._same_box((100, 100, 174, 123), (182, 100, 243, 123)))
+
+    def test_two_lines_of_a_slanted_note_stay_two(self):
+        # The neighbour: two lines of a hand-lettered note, the second lower down a slant, share
+        # most of the shorter one's rows (0.81) and are still two lines: the shorter lies 0.79
+        # inside the other, which it covers only 0.39 of.
+        self.assertFalse(quality._same_box((100, 110, 220, 180), (98, 100, 174, 154)))
+
+    def test_the_lines_of_a_tilted_paragraph_stay_apart(self):
+        # The neighbour, found in review: the upright boxes of the lines of a paragraph written at
+        # a slant lie over each other as much as a line and its glow, and the three became one box
+        # (one line read, two lost).  Tilted lines are weighed by their tilted quads.
+        for angle, width, size in ((15, 400, 0.7), (20, 400, 0.7), (25, 250, 0.7), (30, 250, 1.0)):
+            mask = np.zeros((700, 700), np.uint8)
+            boxes, quads = [], {}
+            turn = cv2.getRotationMatrix2D((150, 300), angle, 1.0)
+            for k in range(3):
+                layer = np.zeros_like(mask)
+                base = 300 + k * round(29 * size)
+                cv2.putText(layer, "MMMMMMMMMMMMMMMMMMMM", (150, base), cv2.FONT_HERSHEY_SIMPLEX, size, 255, 2)
+                layer[:, 150 + width:] = 0
+                layer = cv2.warpAffine(layer, turn, (700, 700), flags=cv2.INTER_NEAREST)
+                ys, xs = np.nonzero(layer)
+                boxes.append((int(xs.min()) - 1, int(ys.min()) - 1, int(xs.max()) + 2, int(ys.max()) + 2))
+                top = base - round(22 * size) - 2
+                corners = np.array([[148, top, 1], [152 + width, top, 1], [152 + width, base + 3, 1], [148, base + 3, 1]])
+                quads[k] = (corners @ turn.T).tolist()
+                mask |= layer
+            with self.subTest(angle=angle):
+                repaired, changes = repair_lines(mask, boxes, tilted=quads)
+                self.assertFalse([c for c in changes if c[0] == "same"], changes)
+                self.assertGreaterEqual(len(repaired), 3, repaired)
+
+    def test_the_pieces_of_one_tilted_box_are_weighed_as_boxes(self):
+        # Corpus round: a slanted sound effect boxed by one tilted quad was cut in two pieces; both
+        # took the quad, were one line, and the level union went to the drawing, left in English.
+        quad = [(156, 100), (219, 125), (210, 148), (146, 123)]
+        pieces = [((153, 106, 193, 135), 0), ((177, 118, 219, 147), 0)]
+        self.assertEqual(quality._join_same_lines(pieces, {0: quad}, []), pieces)
+        # A level box over the same word from another detector is weighed by the quad: one word.
+        joined = quality._join_same_lines([((146, 100, 219, 148), 0), ((150, 104, 214, 143), 1)], {0: quad}, [])
+        self.assertEqual(len(joined), 1)
+
+    def test_a_tilted_word_boxed_again_is_one_word(self):
+        # The other side: a short word whose detector quad came out tilted, boxed again level a
+        # little lower by the second detector, is still one word read once.
+        mask = np.zeros((300, 400), np.uint8)
+        cv2.putText(mask, "WERE", (150, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.6, 255, 2)
+        lines = [(20, 20, 380, 44), (20, 240, 380, 264)]
+        quad = [(157, 98), (211, 104), (209, 123), (155, 117)]                # tilted about 6 degrees
+        repaired, _ = repair_lines(mask, lines + [(155, 98, 211, 123), (150, 104, 206, 121)], tilted={2: quad})
+        self.assertEqual(len([b for b, _ in repaired if 60 < b[1] < 200]), 1, repaired)
+
     def test_punctuation_beside_the_word_on_its_row_is_its_end(self):
         # "WHAT" and "?!" in two boxes on one row: the engine used to join them.
         self.assertEqual(quality.punctuation_owners([(100, 50, 160, 70), (164, 50, 180, 70)], ["WHAT", "?!"]), {1: 0})
