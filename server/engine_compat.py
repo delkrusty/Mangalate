@@ -2074,8 +2074,9 @@ async def read_arcs(self, config, ctx, lost):
 # keeping every reading that ends, and one with fewer unknown words is taken when the OCR found it
 # almost as likely: the image chooses between the letters it shows ambiguously ("IROM"/"IRON" at the
 # end of a line), the word list only breaks the tie.  A name every reading reads the same is kept.
-# Only the first reading of the page's lines chooses: the readings again (halo, sideways and stacked,
-# rescued lines) pick among their own tries by the text, and keep the engine's.
+# Only the first reading of the page's lines chooses, and a dropped line read again beside its
+# paragraph (rescue_ocr), which is still its first reading: the other readings again (halo, sideways
+# and stacked) pick among their own tries by the text, and keep the engine's.
 OCR_CHOICE_MARGIN = 6.0      # natural-log units: an alternative at most e^6 (about 400) times less likely; at 8 right words turn into others
 OCR_CHOICE_BEAMS = 5         # readings followed at once, as the engine does
 OCR_CHOICE_READINGS = 12     # finished readings compared at most per line
@@ -2385,7 +2386,13 @@ def rescue_ocr(original_ocr):
                 candidates.append(line)
             if not candidates:
                 break
-            read = await dispatch_ocr(config.ocr.ocr, ctx.img_rgb, candidates, retry, self.device, self.verbose)
+            # Read again, a dropped line is still the line's first reading: it chooses like one
+            # (choose_readings), or whether a doubtful line is fixed hangs on the batch it was read in.
+            choosing = _OCR_CHOOSING.set(True)
+            try:
+                read = await dispatch_ocr(config.ocr.ocr, ctx.img_rgb, candidates, retry, self.device, self.verbose)
+            finally:
+                _OCR_CHOOSING.reset(choosing)
             rescued += [line for line in read if len(letters(line)) >= 2 and not drawing(line)]
             # Kept out of the cleaning mask by refine_mask_consistently.
             ctx.mangalate_drawn += [list(_box(l.pts)) for l in read if len(letters(l)) >= 2 and drawing(l)]

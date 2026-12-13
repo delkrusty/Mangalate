@@ -2312,7 +2312,9 @@ class OcrRescueTest(unittest.TestCase):
         from engine_compat import rescue_ocr, RESCUE_PROB
         seen = {}
         async def dispatch(name, image, textlines, config, device, verbose):
+            import engine_compat
             seen["prob"], seen["count"] = config.prob, len(textlines)
+            seen["choosing"] = engine_compat._OCR_CHOOSING.get()
             for line in textlines:
                 line.text, line.prob = reading, 0.08
             return list(textlines)
@@ -2344,6 +2346,16 @@ class OcrRescueTest(unittest.TestCase):
         self.assertEqual(seen["count"], 1)
         self.assertEqual(len(result), 4)
         self.assertEqual(len(ctx.mangalate_ocr_rescued), 1)
+
+    def test_a_dropped_line_read_again_chooses_its_reading(self):
+        # Corpus round: a doubtful line ("fiME") passed the threshold in one batch and the reading
+        # was chosen ("finE"); in another batch it was dropped, read again here and kept "fiME".
+        # Read again, it is still the line's first reading and chooses like one.
+        import engine_compat
+        lines = [self.Line((100, 40 + i * 34, 300, 68 + i * 34)) for i in range(4)]
+        _, seen, _ = self.run_ocr(lines, [lines[2]])
+        self.assertTrue(seen["choosing"])
+        self.assertFalse(engine_compat._OCR_CHOOSING.get())           # and only while it is read
 
     def test_drawn_symbol_read_as_one_letter_repeated_is_not_rescued(self):
         # One Piece 1161 p16: an anger vein and a broken heart under the last line of a
