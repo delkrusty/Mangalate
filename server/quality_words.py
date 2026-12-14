@@ -265,6 +265,31 @@ def _broken(token):
     return core[:1] in hyphens or core[-1:] in hyphens
 
 
+LINE_WORDS = 3      # a line the OCR dropped is English text with this many different words of the list or more...
+LINE_UNKNOWN = 0.5  # ...and at most this many unknown words for each known one
+ALONE_WIDE = 4.0    # a dropped box alone at least this many times as wide as tall may hold that many words
+
+
+def english_line(text):
+    """True when an OCR reading is a line of English text: LINE_WORDS different words of the list or
+    more, one of them of three letters or more, and no more than LINE_UNKNOWN unknown words for
+    each known one.  Words are the runs of
+    letters (an apostrophe inside counts), so quotes and dots the OCR glued between words
+    ("“Shimanchu”means“islanders,”the") split them; one letter says nothing either way.
+
+    A note in lower-case italics read at 0.1 ("*“Tii” is Okinawan for the hand...") is dropped
+    by the 48px OCR's bar of 0.2, as a drawing is: the drawing does not read as words.
+    """
+    common, names = english_words()
+    if not common:
+        return False
+    words = [w for w in re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", str(text or "")) if len(w) >= 2]
+    known = [w.upper() for w in words if _known_part(w.upper(), common, names)]
+    # Different words, one of three letters or more: strokes read as "III III" or "IN IN ON" are no text.
+    return (len(set(known)) >= LINE_WORDS and any(len(w) >= 3 for w in known)
+            and len(words) - len(known) <= LINE_UNKNOWN * len(known))
+
+
 def _known_part(part, common, names):
     if part.endswith("'S") and len(part) > 3:
         part = part[:-2]

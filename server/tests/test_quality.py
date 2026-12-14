@@ -2391,7 +2391,7 @@ class OcrRescueTest(unittest.TestCase):
             seen["prob"], seen["count"] = config.prob, len(textlines)
             seen["choosing"] = engine_compat._OCR_CHOOSING.get()
             for line in textlines:
-                line.text, line.prob = reading, 0.08
+                line.text, line.prob = reading(line) if callable(reading) else reading, 0.08
             return list(textlines)
         module = types.ModuleType("manga_translator.ocr")
         module.dispatch = dispatch
@@ -2451,10 +2451,51 @@ class OcrRescueTest(unittest.TestCase):
         self.assertEqual(ctx.mangalate_drawn, [])
 
     def test_lonely_dropped_line_is_left_alone(self):
+        # Read again, it is no English text: a drawing or a mark the detector took for a line.
         lines = [self.Line((100, 40, 300, 68)), self.Line((100, 600, 300, 628))]
-        result, seen, _ = self.run_ocr(lines, [lines[1]])
-        self.assertEqual(seen, {})
-        self.assertEqual(len(result), 1)
+        for reading in ("MUSTVE MAL-", "GAAA", "XKQT ZZV", "OK"):
+            result, _, ctx = self.run_ocr(lines, [lines[1]], reading=reading)
+            self.assertEqual(len(result), 1, reading)
+            self.assertFalse(getattr(ctx, "mangalate_ocr_rescued", []), reading)
+
+    def test_lonely_dropped_lines_that_read_as_english_text_are_kept(self):
+        # A translator's note in lower-case italics under a panel, far from any speech, read
+        # under the OCR's bar: kept when it reads as English text, with the line beside it.
+        lines = [self.Line((100, 40, 300, 68)), self.Line((100, 600, 500, 622)), self.Line((100, 626, 460, 648))]
+        result, _, ctx = self.run_ocr(lines, lines[1:], reading="*“Kiri” is the old word for mist, and a name for a blade.")
+        self.assertEqual(len(result), 3)
+        self.assertEqual(len(ctx.mangalate_ocr_rescued), 2)
+
+    def test_a_chain_of_dropped_lines_from_a_kept_line_is_read_as_before(self):
+        # Three dropped lines under a kept one, half a line apart: the third is too far from the
+        # kept line to be read beside it, but is reached through the second, and the last one
+        # ("WORLD.") through the third.  Taken first as lines alone, the third read as English and
+        # the last, held to that, stayed unread and kept the whole caption in English.
+        lines = [self.Line((100, 40 + i * 42, 300, 68 + i * 42)) for i in range(4)]
+        reading = lambda line: "WORLD." if line is lines[3] else "the old word for mist and blade"
+        result, _, ctx = self.run_ocr(lines, lines[1:], reading=reading)
+        self.assertEqual(len(result), 4)
+        self.assertEqual(len(ctx.mangalate_ocr_rescued), 3)
+        self.assertEqual(ctx.mangalate_unread, [])
+
+    def test_a_line_beside_only_a_lonely_english_line_must_read_as_english_too(self):
+        # The handle over a post ("@AAAXX" read "GAAA") beside its text: kept through the text
+        # line, it went to the AI as a word.  It stays out, unread.
+        lines = [self.Line((100, 40, 300, 68)), self.Line((100, 600, 160, 616)), self.Line((100, 620, 500, 642))]
+        note = "*“Kiri” is the old word for mist, and a name for a blade."
+        result, _, ctx = self.run_ocr(lines, lines[1:], reading=lambda line: "GAAA" if line is lines[1] else note)
+        self.assertEqual(len(result), 2)
+        self.assertEqual(len(ctx.mangalate_ocr_rescued), 1)
+        self.assertEqual([list(b) for b in ctx.mangalate_unread], [[100, 600, 160, 616]])
+
+    def test_english_line(self):
+        from quality_words import english_line
+        self.assertTrue(english_line("*“Kiri”is the old word for mist, and a name for,a blade"))
+        self.assertTrue(english_line("“Kiri”means“mist,”the old word"))          # quotes glued between words
+        self.assertTrue(english_line("I'm thinking of the 2nd year or the lst one."))
+        for text in ("", "GAAA", "DTHEDDJ", "CH", "ン", "HAVE", "MDDLE", "BVT YOVR FAVOVRITE KoToBVKI ABOVT",
+                     "the old XKQT ZZVR BRRT", "IN IN IN", "AN IN ON", "III III III", "ON ON ON ON"):
+            self.assertFalse(english_line(text), text)
 
     def test_last_two_dropped_lines_are_both_read_again(self):
         # Webtoon in a narrow condensed font: the last two lines of a caption were dropped; the

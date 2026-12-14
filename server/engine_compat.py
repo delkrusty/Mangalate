@@ -2372,35 +2372,73 @@ def rescue_ocr(original_ocr):
         def drawing(line):
             found = set(letters(line))
             return len(found) == 1 and not found & set("AEIOUY")
-        rescued, ctx.mangalate_drawn, tried = [], [], set()
-        # A line beside a line read again is read again too: in a narrow condensed font the last
-        # two lines of a caption were dropped, and the last one stayed in English (webtoon "WORLD.").
-        while True:
-            beside = kept_boxes + [_box(l.pts) for l in rescued]
-            candidates = []
-            for i in near_lines(trimmed, beside):
-                if i in tried:
-                    continue
-                tried.add(i)
-                line = lost[i]
-                if trimmed[i] != _box(line.pts):
-                    from manga_translator.utils import Quadrilateral
-                    x0, y0, x1, y1 = trimmed[i]
-                    line = Quadrilateral(np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], dtype=np.int64), "",
-                                         getattr(line, "prob", 0.0))
-                candidates.append(line)
-            if not candidates:
-                break
-            # Read again, a dropped line is still the line's first reading: it chooses like one
-            # (choose_readings), or whether a doubtful line is fixed hangs on the batch it was read in.
+        from quality_words import ALONE_WIDE, english_line
+        rescued, ctx.mangalate_drawn, tried, lone = [], [], set(), set()
+
+        async def chain():
+            # A line beside a line read again is read again too: in a narrow condensed font the last
+            # two lines of a caption were dropped, and the last one stayed in English (webtoon "WORLD.").
+            # A line beside only lines kept as English text (lone, below) is held to that too: the
+            # handle over a post ("@AAAXX" read "GAAA") stays out, and unread, its block stays as
+            # drawn instead of half translated.
+            nonlocal rescued
+            while True:
+                beside = kept_boxes + [_box(l.pts) for l in rescued]
+                loose = set(near_lines(trimmed, kept_boxes + [_box(l.pts) for l in rescued if id(l) not in lone]))
+                candidates, strict = [], set()
+                for i in near_lines(trimmed, beside):
+                    if i in tried:
+                        continue
+                    tried.add(i)
+                    line = lost[i]
+                    if trimmed[i] != _box(line.pts):
+                        from manga_translator.utils import Quadrilateral
+                        x0, y0, x1, y1 = trimmed[i]
+                        line = Quadrilateral(np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], dtype=np.int64), "",
+                                             getattr(line, "prob", 0.0))
+                    candidates.append(line)
+                    if i not in loose:
+                        strict.add(id(line))
+                if not candidates:
+                    break
+                # Read again, a dropped line is still the line's first reading: it chooses like one
+                # (choose_readings), or whether a doubtful line is fixed hangs on the batch it was read in.
+                choosing = _OCR_CHOOSING.set(True)
+                try:
+                    read = await dispatch_ocr(config.ocr.ocr, ctx.img_rgb, candidates, retry, self.device, self.verbose)
+                finally:
+                    _OCR_CHOOSING.reset(choosing)
+                new = [line for line in read if len(letters(line)) >= 2 and not drawing(line)
+                       and (id(line) not in strict or english_line(line.text))]
+                lone.update(id(line) for line in new if id(line) in strict)
+                rescued += new
+                # Kept out of the cleaning mask by refine_mask_consistently.
+                ctx.mangalate_drawn += [list(_box(l.pts)) for l in read if len(letters(l)) >= 2 and drawing(l)]
+
+        await chain()
+        # Then a dropped line the chain from the kept lines did not reach is read again too, and kept
+        # only when it reads as English text (quality_words.english_line): a translator's note in
+        # lower-case italics, read at 0.1 under the OCR's bar, was lost whole, while a drawing the
+        # detector took for a line does not read as words.  Only a box wide enough to hold words is
+        # read: a lone mark, letter or kana costs a reading.  The lines beside it follow, held to it.
+        alone = [i for i in range(len(lost)) if i not in tried and getattr(lost[i], "direction", "h") == "h"
+                 and trimmed[i][2] - trimmed[i][0] >= ALONE_WIDE * max(1, trimmed[i][3] - trimmed[i][1])]
+        if alone:
             choosing = _OCR_CHOOSING.set(True)
             try:
-                read = await dispatch_ocr(config.ocr.ocr, ctx.img_rgb, candidates, retry, self.device, self.verbose)
+                read = await dispatch_ocr(config.ocr.ocr, ctx.img_rgb, [lost[i] for i in alone], retry,
+                                          self.device, self.verbose)
             finally:
                 _OCR_CHOOSING.reset(choosing)
-            rescued += [line for line in read if len(letters(line)) >= 2 and not drawing(line)]
-            # Kept out of the cleaning mask by refine_mask_consistently.
-            ctx.mangalate_drawn += [list(_box(l.pts)) for l in read if len(letters(l)) >= 2 and drawing(l)]
+            found = {id(line) for line in read if english_line(line.text)}
+            for i in alone:
+                if id(lost[i]) in found:
+                    tried.add(i)
+                    rescued.append(lost[i])
+                    lone.add(id(lost[i]))
+            if found:
+                print(f"OCR rescue: {len(found)} dropped line(s) read again as English text", flush=True)
+                await chain()
         if not tried:
             return result
         # Lines beside the text that stay unread: their block is left as drawn (classify_regions).
