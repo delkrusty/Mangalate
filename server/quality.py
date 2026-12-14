@@ -38,7 +38,7 @@ from quality_text import (  # noqa: F401  (re-exported: callers use quality.<nam
 from quality_words import (  # noqa: F401  (re-exported: callers use quality.<name>)
     OCR_CONFUSIONS, OCR_FINAL_L, DIGIT_WORD_LETTERS, english_words, SLANG, _known, _contractions,
     _ocr_candidates, fix_ocr_words, misread_names, SUFFIXES, HONORIFICS, SFX_SHAPE, SAME_CRY, SOUND_WORDS,
-    english_sound_effect, stray_cjk,
+    english_sound_effect, stray_cjk, unknown_words, ocr_words, words_to_keep,
 )
 from quality_translation import (  # noqa: F401  (re-exported: callers use quality.<name>)
     SPEECH_WORDS, run_together, spaced_words, reads_as_speech, FEMALE_EVIDENCE, FEMININE_SELF, NT, SOURCE_NEGATION,
@@ -2304,17 +2304,45 @@ def _near(box, others, height):
                and max(b[1] - box[3], box[1] - b[3]) <= NEAR_LINES * height for b in others)
 
 
-SAME_BOX = 0.8  # two line boxes overlapping this much (intersection over union) hold the same line
+SAME_BOX = 0.8  # two line boxes overlapping this much (intersection over union) hold the same line...
+SAME_LINE_INSIDE = 0.72  # ...as do two level boxes sharing this share of the smaller one...
+SAME_LINE_LARGER = 0.5   # ...and this share of the larger, or this share of the smaller alone (a word
+SAME_LINE_WORD = 0.9     # boxed again inside its line's box)...
+SAME_LINE_TALLER = 1.5   # ...the taller at most this many times as tall (a line boxed again with its glow)
 
 
-def _same_box(a, b):
+def _same_box(a, b, shapes=None):
+    """Two line boxes hold the same line: they overlap by SAME_BOX, or the smaller lies mostly
+    inside the larger (SAME_LINE_INSIDE, SAME_LINE_LARGER) or all but inside it (SAME_LINE_WORD, a
+    word inside its line), at most SAME_LINE_TALLER times as tall.
+
+    Corpus round: in windows with glowing letters, the second box of each line was wider and a
+    third taller for the glow, overlapped the first less than SAME_BOX, and every line was read
+    twice (copies: 0.82 or more of the smaller, 0.63 or more of the larger; two different lines
+    close by: at most 0.60 of the smaller, or 0.38 of the larger).  The upright boxes of the lines
+    of a tilted paragraph lie over each other as much as a glow does: when one of the lines is
+    tilted, ``shapes`` holds the two lines' outlines (its tilted quad, the other's box) and the
+    shares are those of the outlines, which two lines of a paragraph hardly share.
+    """
     ix = min(a[2], b[2]) - max(a[0], b[0])
     iy = min(a[3], b[3]) - max(a[1], b[1])
     if ix <= 0 or iy <= 0:
         return False
     inter = ix * iy
-    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
-    return inter >= SAME_BOX * union
+    areas = sorted(((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1])))
+    if inter >= SAME_BOX * (areas[0] + areas[1] - inter):
+        return True
+    heights = sorted((a[3] - a[1], b[3] - b[1]))
+    if heights[1] > SAME_LINE_TALLER * heights[0]:
+        return False
+    if shapes is not None:
+        polygons = [np.asarray(shape, np.float32).reshape(-1, 2) for shape in shapes]
+        inter = float(cv2.intersectConvexConvex(polygons[0], polygons[1])[0])
+        areas = sorted(abs(float(cv2.contourArea(p))) for p in polygons)
+        if areas[0] <= 0:
+            return False
+    return inter >= SAME_LINE_WORD * areas[0] or (inter >= SAME_LINE_INSIDE * areas[0]
+                                                  and inter >= SAME_LINE_LARGER * areas[1])
 
 
 ROW_SHARE = 0.7  # boxes sharing this share of the shorter one's rows are on one row...
@@ -2436,7 +2464,41 @@ def near_lines(lost, kept):
             and _near((x0, y0, x1, y1), kept, height)]
 
 
-def repair_lines(mask, boxes, gray=None, rebuild=False):
+def _join_same_lines(result, tilted, changes):
+    """``result`` ((box, source) pairs) with the boxes of one line joined into their union.
+
+    Each box is weighed against the boxes already joined, not their growing union, or the union
+    of two lines of a tilted paragraph takes in the third.  ``tilted`` maps a tilted source to its
+    quad (repair_lines).
+    """
+    unique, joined = [], []
+
+    def outline(box, source):
+        x0, y0, x1, y1 = box
+        return tilted[source] if source in tilted else [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+
+    for box, source in result:
+        for k, (other, kept_source) in enumerate(unique):
+            # Two pieces of one tilted box share its quad: they are weighed as boxes, or the halves
+            # of a slanted word cut apart would always be one line.
+            if any(_same_box(box, member, None if source == member_source
+                             or source not in tilted and member_source not in tilted else
+                             (outline(box, source), outline(member, member_source)))
+                   for member, member_source in joined[k]):
+                # Both boxes together: the fitted one may have lost the end of the line (a
+                # title read as "Mayuts", Grand Blue 102 p4).
+                unique[k] = ((min(box[0], other[0]), min(box[1], other[1]), max(box[2], other[2]),
+                              max(box[3], other[3])), kept_source)
+                joined[k].append((box, source))
+                changes.append(("same", box, [other]))
+                break
+        else:
+            unique.append((box, source))
+            joined.append([(box, source)])
+    return unique
+
+
+def repair_lines(mask, boxes, gray=None, rebuild=False, tilted=None):
     """Return (boxes, changes) with multi-line boxes split and missed lines added.
 
     ``boxes`` are axis-aligned (x0, y0, x1, y1) horizontal text lines and
@@ -2445,7 +2507,8 @@ def repair_lines(mask, boxes, gray=None, rebuild=False):
     None for a line found only in the mask.  ``gray``, the page in grey levels,
     lets a line box grow over letters the mask missed.  ``rebuild`` adds the lines
     rebuilt to read a speech over the drawing (edge lines, boxes cut at a valley),
-    which only "translate everything" translates.
+    which only "translate everything" translates.  ``tilted`` maps the index of a box over a
+    tilted line to the line's tilted quad (4 corners): see _same_box.
     """
     if mask is None or not boxes:
         return [(b, i) for i, b in enumerate(boxes)], []
@@ -2528,18 +2591,7 @@ def repair_lines(mask, boxes, gray=None, rebuild=False):
     result = fit_lines(ink, result, height, changes, gray, valley=rebuild)
     # Two detector boxes over the same line (a small one inside a large one) fit to the same
     # letters: one is enough, or the line is read twice ("PIRATES PIRATES", One Piece 1161 p4).
-    unique = []
-    for box, source in result:
-        for k, (other, kept_source) in enumerate(unique):
-            if _same_box(box, other):
-                # Both boxes together: the fitted one may have lost the end of the line (a
-                # title read as "Mayuts", Grand Blue 102 p4).
-                unique[k] = ((min(box[0], other[0]), min(box[1], other[1]), max(box[2], other[2]),
-                              max(box[3], other[3])), kept_source)
-                changes.append(("same", box, [other]))
-                break
-        else:
-            unique.append((box, source))
+    unique = _join_same_lines(result, tilted or {}, changes)
     result = _join_row_pieces(unique, gray, changes)
     # Lines of the mask that no box covers.
     known = np.zeros_like(ink)

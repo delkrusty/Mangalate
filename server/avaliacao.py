@@ -6,6 +6,8 @@ colab/batch.py with --diagnostics. It never calls an AI and never reads secrets.
     py avaliacao.py rodar --rodada base-1 [--gpu]       # runs the local corpus (teste/corpus.json)
     py avaliacao.py medir teste-curto/base-1             # writes avaliacao.json and avaliacao.md
     py avaliacao.py comparar teste-curto/base-1 teste-curto/base-2
+    py avaliacao.py rodar --rodada ocr-1 --so-ocr        # stops after the OCR: no AI, no cleaning
+    py avaliacao.py ocr teste-curto/ocr-1 [--antes teste-curto/ocr-0]   # OCR against teste/gabarito.json
 
 The numbers point to the pages worth opening; they do not replace looking at them
 (CLAUDE.md, quality priorities). Each metric maps to one priority:
@@ -333,6 +335,355 @@ def compare_md(diff, before_name, after_name):
     return "\n".join(lines) + "\n"
 
 
+# OCR against the answer key --------------------------------------------------
+# teste/gabarito.json (only on the PC, never in git) holds the English text of every page of
+# the corpus, read by eye, each with its box in page coordinates and its kind.
+
+# A region belongs to a key entry when they share this much of the smaller of the two boxes.
+KEY_MATCH_SHARE = 0.5
+# A key entry split into this many regions or fewer is read in the order that fits it best
+# (the order is the merge's business, not the OCR's); more are read top to bottom.
+KEY_MAX_ORDERED = 5
+# Kinds of key text whose loss leaves the reader without something written on the page;
+# sound effects ("som") stay as drawn by design.
+KEY_SPEECH_KINDS = ("balao", "legenda", "arte", "nota")
+# Text the engine is not asked to read (Japanese left in a scan): its regions are not extras.
+KEY_SKIPPED_KINDS = ("japones",)
+# Entries with the most letter errors listed in ocr.md.
+KEY_WORST_LISTED = 30
+# Size bands of the original letters, by the height of their capitals in px (the regions'
+# letra.original): the OCR scales each line to 48 px, so a small letter is blown up more than
+# twice, and the large ones are titles, shouts and system windows.
+KEY_LETTER_SMALL = 14    # px: below this, small
+KEY_LETTER_LARGE = 24    # px: from this up, large; medium in between
+KEY_LETTER_BANDS = ("pequena", "media", "grande")
+# An entry with no measured letters (lost, joined, or left on the art, which is not lettered)
+# gets the height its key box suggests: capitals of about this times the square root of the box
+# area per letter (corpus base: half the measured entries between 0.71 and 0.83).
+KEY_LETTER_FROM_BOX = 0.77
+
+
+def ocr_normal(text):
+    """Upper-case words of letters and digits: punctuation, apostrophes, accents and the hyphen
+    that breaks a word across two lines are not reading errors."""
+    text = unicodedata.normalize("NFKD", str(text or "")).replace("’", "'")
+    text = "".join(ch for ch in text if not unicodedata.combining(ch)).upper().replace("'", "")
+    text = re.sub(r"-\s+", "", text)
+    return " ".join(re.sub(r"[^A-Z0-9]+", " ", text).split())
+
+
+def edit_distance(a, b):
+    """Levenshtein distance between two sequences (strings, or lists of words)."""
+    previous = list(range(len(b) + 1))
+    for i, x in enumerate(a, 1):
+        current = [i]
+        for j, y in enumerate(b, 1):
+            current.append(min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (x != y)))
+        previous = current
+    return previous[-1]
+
+
+def word_changes(key_words, read_words):
+    """Aligned word differences, as (key word, read word) pairs; "" stands for a missing word."""
+    rows, cols = len(key_words), len(read_words)
+    cost = [[0] * (cols + 1) for _ in range(rows + 1)]
+    for i in range(rows + 1):
+        for j in range(cols + 1):
+            if i == 0 or j == 0:
+                cost[i][j] = i + j
+            else:
+                cost[i][j] = min(cost[i - 1][j] + 1, cost[i][j - 1] + 1,
+                                 cost[i - 1][j - 1] + (key_words[i - 1] != read_words[j - 1]))
+    changes, i, j = [], rows, cols
+    while i or j:
+        if i and j and cost[i][j] == cost[i - 1][j - 1] + (key_words[i - 1] != read_words[j - 1]):
+            if key_words[i - 1] != read_words[j - 1]:
+                changes.append((key_words[i - 1], read_words[j - 1]))
+            i, j = i - 1, j - 1
+        elif i and cost[i][j] == cost[i - 1][j] + 1:
+            changes.append((key_words[i - 1], ""))
+            i -= 1
+        else:
+            changes.append(("", read_words[j - 1]))
+            j -= 1
+    return changes[::-1]
+
+
+def box_share(a, b):
+    """Area two boxes have in common, over the area of the smaller one."""
+    width, height = min(a[2], b[2]) - max(a[0], b[0]), min(a[3], b[3]) - max(a[1], b[1])
+    smaller = min((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1]))
+    if width <= 0 or height <= 0 or smaller <= 0:
+        return 0.0
+    return width * height / smaller
+
+
+def match_key(entries, boxes):
+    """({entry index: [region indexes]}, [region indexes no entry owns]); each region goes to
+    the entry it shares the most with, a tie to the entry closest to its own size."""
+    owned, extras = {i: [] for i in range(len(entries))}, []
+    for r, box in enumerate(boxes):
+        area = max(1, (box[2] - box[0]) * (box[3] - box[1]))
+
+        def fit(i):
+            entry = entries[i]["caixa"]
+            other = max(1, (entry[2] - entry[0]) * (entry[3] - entry[1]))
+            return box_share(box, entry), -abs(np.log(area / other))
+        best = max(range(len(entries)), key=fit, default=None)
+        if best is None or fit(best)[0] < KEY_MATCH_SHARE:
+            extras.append(r)
+        else:
+            owned[best].append(r)
+    return owned, extras
+
+
+def best_reading(key, texts, boxes):
+    """The regions' text joined in the order closest to the key."""
+    from itertools import permutations
+    if len(texts) > KEY_MAX_ORDERED:
+        order = sorted(range(len(texts)), key=lambda k: (boxes[k][1], boxes[k][0]))
+        return " ".join(texts[k] for k in order)
+    target = key.replace(" ", "")
+    return min((" ".join(texts[k] for k in order) for order in permutations(range(len(texts)))),
+               key=lambda joined: edit_distance(target, joined.replace(" ", "")))
+
+
+def entry_letter(entry, regions):
+    """(height of the entry's capitals in px, "medida" or "estimada"): the median letra.original
+    of its regions, else KEY_LETTER_FROM_BOX from its key box."""
+    measured = [float(r["letra"]["original"]) for r in regions
+                if isinstance(r.get("letra"), dict) and r["letra"].get("original")]
+    if measured:
+        return round(float(np.median(measured)), 1), "medida"
+    letters = max(1, len(ocr_normal(entry["texto"]).replace(" ", "")))
+    box = entry["caixa"]
+    area = max(0, box[2] - box[0]) * max(0, box[3] - box[1])
+    return round(KEY_LETTER_FROM_BOX * float(np.sqrt(area / letters)), 1), "estimada"
+
+
+def letter_band(height):
+    if height < KEY_LETTER_SMALL:
+        return "pequena"
+    return "grande" if height >= KEY_LETTER_LARGE else "media"
+
+
+def score_ocr_page(entries, rows, offset, field):
+    """Each key entry of a page against the regions that cover it."""
+    boxes = [[r["caixa"][0], r["caixa"][1] - offset, r["caixa"][2], r["caixa"][3] - offset] for r in rows]
+    texts = [ocr_normal(r.get(field) if r.get(field) is not None else r.get("ocr")) for r in rows]
+    owned, extras = match_key(entries, boxes)
+    scored = []
+    for i, entry in enumerate(entries):
+        key, kind = ocr_normal(entry["texto"]), entry.get("tipo")
+        if kind in KEY_SKIPPED_KINDS or not key:
+            continue
+        item = {"texto": entry["texto"], "tipo": kind}
+        item["letra"], item["letra_fonte"] = entry_letter(entry, [rows[k] for k in owned[i]])
+        item["tamanho"] = letter_band(item["letra"])
+        if entry.get("duvida"):
+            item["duvida"] = True
+        if not owned[i]:
+            # Read inside a region that went to another entry: joined to it, not lost.
+            item["estado"] = "juntada" if any(box_share(b, entry["caixa"]) >= KEY_MATCH_SHARE
+                                              for b in boxes) else "perdida"
+            scored.append(item)
+            continue
+        read = best_reading(key, [texts[k] for k in owned[i]], [boxes[k] for k in owned[i]])
+        changes = word_changes(key.split(), read.split())
+        item.update(estado="lida", leitura=read, regioes=[rows[k]["regiao"] for k in owned[i]],
+                    letras=len(key.replace(" ", "")),
+                    erros_letras=edit_distance(key.replace(" ", ""), read.replace(" ", "")),
+                    palavras=len(key.split()), erros_palavras=edit_distance(key.split(), read.split()),
+                    trocas=[list(pair) for pair in changes])
+        scored.append(item)
+    loose = [{"regiao": rows[k]["regiao"], "texto": texts[k]} for k in extras if texts[k]]
+    return scored, loose
+
+
+def ocr_totals(items, loose=0):
+    read = [x for x in items if x.get("estado") == "lida"]
+    letters, words = sum(x["letras"] for x in read), sum(x["palavras"] for x in read)
+    letter_errors, word_errors = sum(x["erros_letras"] for x in read), sum(x["erros_palavras"] for x in read)
+    speech = [x for x in items if x.get("tipo") in KEY_SPEECH_KINDS]
+    return {"falas": len(items), "lidas": len(read), "letras": letters, "erros_letras": letter_errors,
+            "cer": round(letter_errors / letters, 4) if letters else None,
+            "palavras": words, "erros_palavras": word_errors,
+            "wer": round(word_errors / words, 4) if words else None,
+            "falas_com_erro": sum(x["erros_palavras"] > 0 for x in read),
+            "perdidas": sum(x.get("estado") == "perdida" for x in speech),
+            "juntadas": sum(x.get("estado") == "juntada" for x in items), "fora_do_gabarito": loose}
+
+
+def default_key(root):
+    """teste/gabarito.json next to the teste-curto/ folder that holds the round."""
+    return Path(root).resolve().parents[1] / "teste" / "gabarito.json"
+
+
+def score_ocr(root, key_path=None, field=None):
+    """The OCR of every page of a round (diagnostico/*/regioes.json) against the answer key."""
+    root = Path(root)
+    key_path = Path(key_path) if key_path else default_key(root)
+    key = json.loads(key_path.read_text(encoding="utf-8"))["paginas"]
+    runs = find_runs(root)
+    pages_rows = []
+    for run in runs:
+        stretch = run.relative_to(root).as_posix() if run != root else "."
+        for rows_path in sorted((run / "diagnostico").glob("*/regioes.json")):
+            pages_rows.append((run, stretch, rows_path.parent, json.loads(rows_path.read_text(encoding="utf-8"))))
+    if field is None:
+        # "texto" (what went to the AI, after the OCR word fixes) only in rounds that saved it.
+        field = "texto" if pages_rows and all("texto" in r for *_, rows in pages_rows for r in rows) else "ocr"
+    result = {"rodada": root.name, "campo": field, "gabarito": str(key_path), "trechos": {}, "paginas": {},
+              "sem_gabarito": [], "sem_rodada": []}
+    seen = set()
+    for run, stretch, folder, rows in pages_rows:
+        name = f"{stretch}/{folder.name}"
+        if name not in key:
+            result["sem_gabarito"].append(name)
+            continue
+        seen.add(name)
+        offset = 0
+        strip, page = folder / "1-original.png", run / "originals" / f"{folder.name}.png"
+        if strip.exists() and page.exists():
+            offset = strip_offset(read_image(strip), read_image(page))
+        scored, loose = score_ocr_page(key[name], rows, offset, field)
+        result["paginas"][name] = {"falas": scored, "fora_do_gabarito": loose}
+    stretches = sorted({name.rsplit("/", 1)[0] for name in seen})
+    result["sem_rodada"] = sorted(name for name in key if name.rsplit("/", 1)[0] in stretches and name not in seen)
+    for stretch in stretches:
+        pages = [p for name, p in result["paginas"].items() if name.rsplit("/", 1)[0] == stretch]
+        result["trechos"][stretch] = ocr_totals([x for p in pages for x in p["falas"]],
+                                               sum(len(p["fora_do_gabarito"]) for p in pages))
+    every = [x for p in result["paginas"].values() for x in p["falas"]]
+    kinds = sorted({x["tipo"] for x in every})
+    result["tipos"] = {kind: ocr_totals([x for x in every if x["tipo"] == kind]) for kind in kinds}
+    result["tamanhos"] = {band: ocr_totals([x for x in every if x.get("tamanho") == band]) for band in KEY_LETTER_BANDS}
+    result["total"] = ocr_totals(every, sum(len(p["fora_do_gabarito"]) for p in result["paginas"].values()))
+    return result
+
+
+def percent(value):
+    return "–" if value is None else f"{value:.1%}"
+
+
+OCR_COLUMNS = "| Falas | Lidas | Letras erradas | Palavras erradas | Falas com erro | Perdidas | Juntadas |"
+
+
+def ocr_row(name, totals, extra=True):
+    row = (f"| {name} | {totals['falas']} | {totals['lidas']} | {percent(totals['cer'])} ({totals['erros_letras']}) | "
+           f"{percent(totals['wer'])} ({totals['erros_palavras']}) | {totals['falas_com_erro']} | "
+           f"{totals['perdidas']} | {totals['juntadas']} |")
+    return row + (f" {totals['fora_do_gabarito']} |" if extra else "")
+
+
+def band_label(band):
+    return {"pequena": f"pequena (< {KEY_LETTER_SMALL} px)",
+            "media": f"média ({KEY_LETTER_SMALL} a {KEY_LETTER_LARGE} px)",
+            "grande": f"grande (≥ {KEY_LETTER_LARGE} px)"}[band]
+
+
+def ocr_md(result):
+    field = {"ocr": "texto lido (campo ocr das regiões)",
+             "texto": "texto que vai para a IA (campo texto, depois das correções de palavras)"}[result["campo"]]
+    lines = [f"# OCR contra o gabarito: {result['rodada']}", "",
+             f"Campo medido: {field}. Letras sem contar espaços; maiúsculas, pontuação e apóstrofos não contam.", "",
+             "## Por trecho", "", "| Trecho " + OCR_COLUMNS + " Regiões fora do gabarito |",
+             "|---" * 9 + "|"]
+    lines += [ocr_row(name, totals) for name, totals in result["trechos"].items()]
+    lines += [ocr_row("**total**", result["total"]), "", "## Por tipo de texto", "",
+              "| Tipo " + OCR_COLUMNS, "|---" * 8 + "|"]
+    lines += [ocr_row(name, totals, extra=False) for name, totals in result["tipos"].items()]
+    if result.get("tamanhos"):
+        lines += ["", "## Por tamanho da letra", "",
+                  "Altura das maiúsculas do original (`letra.original` das regiões). Sem medida (fala perdida, "
+                  "juntada ou deixada na arte), a altura é estimada pela caixa do gabarito.", "",
+                  "| Letra " + OCR_COLUMNS, "|---" * 8 + "|"]
+        lines += [ocr_row(band_label(band), totals, extra=False) for band, totals in result["tamanhos"].items()]
+    from collections import Counter
+    pairs = Counter((key, read) for page in result["paginas"].values() for x in page["falas"]
+                    for key, read in x.get("trocas", []))
+    lines += ["", "## Palavras trocadas (gabarito → leitura)", ""]
+    lines += [f"- {key or '∅'} → {read or '∅'}" + (f" ({count}x)" if count > 1 else "")
+              for (key, read), count in pairs.most_common()]
+    worst = sorted(((name, x) for name, page in result["paginas"].items() for x in page["falas"]
+                    if x.get("erros_letras")), key=lambda item: -item[1]["erros_letras"])
+    lines += ["", f"## Falas com mais letras erradas (até {KEY_WORST_LISTED})", ""]
+    lines += [f"- {name}: {x['erros_letras']} — gabarito «{ocr_normal(x['texto'])}» / leitura «{x['leitura']}»"
+              for name, x in worst[:KEY_WORST_LISTED]]
+    lost = [(name, x) for name, page in result["paginas"].items() for x in page["falas"] if x["estado"] != "lida"]
+    lines += ["", "## Perdidas e juntadas", ""]
+    lines += [f"- {name} ({x['tipo']}, {x['estado']}, letra ~{x['letra']:.0f} px): {x['texto']}"
+              if x.get("letra") is not None else f"- {name} ({x['tipo']}, {x['estado']}): {x['texto']}"
+              for name, x in lost]
+    loose = [(name, item) for name, page in result["paginas"].items() for item in page["fora_do_gabarito"]]
+    lines += ["", "## Regiões fora do gabarito", ""]
+    lines += [f"- {name} #{item['regiao']}: {item['texto']}" for name, item in loose]
+    for label, names in (("Páginas sem gabarito", result["sem_gabarito"]),
+                         ("Páginas do gabarito que a rodada não tem", result["sem_rodada"])):
+        if names:
+            lines += ["", f"**{label}:** " + ", ".join(names)]
+    return "\n".join(lines) + "\n"
+
+
+def compare_ocr(before, after):
+    """Totals over the stretches both rounds have, and each entry whose reading changed."""
+    shared = [name for name in after["trechos"] if name in before["trechos"]]
+    rows = [(name, before["trechos"][name], after["trechos"][name]) for name in shared]
+    changed = []
+    for name, page in after["paginas"].items():
+        old = before["paginas"].get(name)
+        if not old:
+            continue
+        for b, a in zip(old["falas"], page["falas"]):
+            if b.get("leitura") != a.get("leitura") or b["estado"] != a["estado"]:
+                delta = a.get("erros_letras", 0) - b.get("erros_letras", 0)
+                changed.append({"pagina": name, "texto": a["texto"], "antes": b.get("leitura", b["estado"]),
+                                "depois": a.get("leitura", a["estado"]), "delta": delta,
+                                "estado": [b["estado"], a["estado"]]})
+    sizes = [(band, before["tamanhos"][band], after["tamanhos"][band]) for band in KEY_LETTER_BANDS
+             if band in before.get("tamanhos", {}) and band in after.get("tamanhos", {})]
+    return {"trechos": rows, "tamanhos": sizes, "mudaram": changed,
+            "piorou": [c for c in changed if c["delta"] > 0 or c["estado"] == ["lida", "perdida"]]}
+
+
+def compare_ocr_md(diff, before_name, after_name):
+    lines = [f"# OCR: {before_name} → {after_name}", "",
+             "| Trecho | Letras erradas antes | depois | Palavras erradas antes | depois | Perdidas antes | depois |",
+             "|---" * 7 + "|"]
+    for name, b, a in diff["trechos"]:
+        lines.append(f"| {name} | {percent(b['cer'])} ({b['erros_letras']}) | {percent(a['cer'])} ({a['erros_letras']}) | "
+                     f"{percent(b['wer'])} ({b['erros_palavras']}) | {percent(a['wer'])} ({a['erros_palavras']}) | "
+                     f"{b['perdidas']} | {a['perdidas']} |")
+    for band, b, a in diff.get("tamanhos", []):
+        lines.append(f"| letra {band_label(band)} | {percent(b['cer'])} ({b['erros_letras']}) | "
+                     f"{percent(a['cer'])} ({a['erros_letras']}) | {percent(b['wer'])} ({b['erros_palavras']}) | "
+                     f"{percent(a['wer'])} ({a['erros_palavras']}) | {b['perdidas']} | {a['perdidas']} |")
+    lines += ["", f"Falas cuja leitura mudou: {len(diff['mudaram'])}", ""]
+    for c in sorted(diff["mudaram"], key=lambda c: c["delta"]):
+        lines.append(f"- {c['pagina']} ({c['delta']:+d} letras): «{ocr_normal(c['texto'])}»: «{c['antes']}» → «{c['depois']}»")
+    if diff["piorou"]:
+        lines += ["", f"**Pioraram: {len(diff['piorou'])}**"]
+    return "\n".join(lines) + "\n"
+
+
+def write_ocr(root, key_path=None, field=None, before=None):
+    root = Path(root)
+    result = score_ocr(root, key_path, field)
+    (root / "ocr.json").write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
+    text = ocr_md(result)
+    (root / "ocr.md").write_text(text, encoding="utf-8")
+    print(text.split("## Palavras")[0])
+    print(f"Detalhes em {root / 'ocr.md'}")
+    if before:
+        old = score_ocr(before, key_path, field or result["campo"])
+        diff = compare_ocr(old, result)
+        text = compare_ocr_md(diff, Path(before).name, root.name)
+        (root / "ocr-comparacao.md").write_text(text, encoding="utf-8")
+        print(text)
+        return 1 if diff["piorou"] else 0
+    return 0
+
+
 def image_override(service, image):
     """Compose file that runs the round on another image (a commit built with --imagem), so the
     server the app uses keeps running its own version."""
@@ -341,8 +692,9 @@ def image_override(service, image):
     return f"services:\n  {service}:\n    image: {image}\n"
 
 
-def corpus_commands(corpus, round_name, gpu=False, workdir=HERE, override=None):
-    """One docker command per corpus entry, the same as CLAUDE.md's test round."""
+def corpus_commands(corpus, round_name, gpu=False, workdir=HERE, override=None, ocr_only=False):
+    """One docker command per corpus entry, the same as CLAUDE.md's test round; ocr_only stops
+    each page after the OCR (no AI, cleaning or lettering) to score it with `ocr`."""
     service, profile = ("translator-gpu", "gpu") if gpu else ("translator-cpu", "cpu")
     compose = ["docker", "compose"]
     if override:
@@ -362,6 +714,8 @@ def corpus_commands(corpus, round_name, gpu=False, workdir=HERE, override=None):
             command += ["--art-text", item["art_text"]]
         if gpu:
             command.append("--gpu")
+        if ocr_only:
+            command.append("--ocr-only")
         commands.append((item, command))
     return commands
 
@@ -390,7 +744,7 @@ def run_corpus(args):
         override = target / "compose-imagem.yml"
         override.write_text(image_override("translator-gpu" if args.gpu else "translator-cpu", args.imagem),
                             encoding="utf-8")
-    for item, command in corpus_commands(corpus, args.rodada, args.gpu, server, override):
+    for item, command in corpus_commands(corpus, args.rodada, args.gpu, server, override, args.so_ocr):
         if (target / item["id"] / "review.json").exists():
             print(f"{item['id']}: já rodado, pulando.")
             continue
@@ -399,6 +753,13 @@ def run_corpus(args):
             code = subprocess.call(command, cwd=server, stdout=log, stderr=subprocess.STDOUT)
         if code:
             print(f"  terminou com código {code}; veja {item['id']}.log", flush=True)
+    if args.so_ocr:
+        key = server / "teste" / "gabarito.json"
+        if key.exists():
+            write_ocr(target, key)
+        else:
+            print(f"Sem gabarito em {key}: a rodada ficou em {target}.")
+        return
     write_measure(target)
 
 
@@ -424,16 +785,26 @@ def main(argv=None):
     run.add_argument("--imagem", help="Roda com esta imagem (ex.: mangalate-translator-cpu:base), sem trocar o servidor do app")
     run.add_argument("--only", help="Só estes ids, separados por vírgula")
     run.add_argument("--gpu", action="store_true")
+    run.add_argument("--so-ocr", action="store_true",
+                     help="Para cada página depois do OCR (sem IA, limpeza nem desenho) e dá a nota do OCR")
     meas = sub.add_parser("medir", help="Mede uma rodada que já existe")
     meas.add_argument("pasta")
     comp = sub.add_parser("comparar", help="Compara duas rodadas do mesmo corpus")
     comp.add_argument("antes")
     comp.add_argument("depois")
+    ocr = sub.add_parser("ocr", help="Nota do OCR de uma rodada contra o gabarito (teste/gabarito.json)")
+    ocr.add_argument("pasta")
+    ocr.add_argument("--gabarito", help="Padrão: teste/gabarito.json ao lado de teste-curto/")
+    ocr.add_argument("--campo", choices=("ocr", "texto"),
+                     help="ocr: texto lido; texto: o que vai para a IA (padrão: texto, se a rodada tiver)")
+    ocr.add_argument("--antes", help="Outra rodada, para a tabela antes e depois")
     args = parser.parse_args(argv)
     if args.command == "rodar":
         run_corpus(args)
     elif args.command == "medir":
         write_measure(args.pasta)
+    elif args.command == "ocr":
+        return write_ocr(args.pasta, args.gabarito, args.campo, args.antes)
     else:
         diff = compare(args.antes, args.depois)
         text = compare_md(diff, Path(args.antes).name, Path(args.depois).name)

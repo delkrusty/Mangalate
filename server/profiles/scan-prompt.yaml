@@ -23,7 +23,10 @@ chat_system_template: >
   dash ("LE- LEAVE IT!", "WHE-") is the start of the word the speaker meant, broken off: cut the
   Portuguese word the same way ("Dei- Deixa isso!", "On-"), never translate the fragment as a word
   of its own. Never leave English
-  words in the translation except names, titles and terms Brazilians normally use.
+  words in the translation except names and the few terms Brazilians normally keep in
+  English. A rank, class or title made of ordinary English words is translated even when
+  it is capitalized or written in a game or status window ("the Guardian" -> "o Guardião",
+  "WATCHERS" -> "Observadores", "AWAKENING" -> "Despertar"); only a proper name stays.
   Use "você"; young or casual characters may use "pra", "tá", "né", "a gente"; keep
   standard grammar for formal speech and narration. Keep names and honorifics consistent
   within this page. Portuguese marks gender where English does not ("myself" -> "mesmo"/

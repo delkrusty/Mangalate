@@ -83,6 +83,8 @@ def save_diagnostics(folder, ctx, original):
                          "linhas": [[[int(c) for c in point] for point in quad] for quad in region.lines],
                          "fundo": getattr(region, "mangalate_background", None),
                          "ocr": str(getattr(region, "text_raw", region.text)),
+                         # After the OCR word fixes (engine_compat.fix_ocr): what the AI is given.
+                         "texto": str(getattr(region, "mangalate_sent", None) or region.text),
                          "textos": [str(t) for t in getattr(region, "texts", None) or []],
                          "traducao": str(getattr(region, "translation", "") or "")})
             if state == "traduzida":
@@ -142,6 +144,23 @@ def save_raw_answers(folder):
     (folder / "respostas-invalidas.txt").write_text("\n".join(parts), encoding="utf-8")
 
 
+def stop_after_reading(MangaTranslator, config):
+    """--ocr-only: detection, OCR and the region decisions run as always; the page stops where
+    the translation would start, so no AI is called and nothing is cleaned or lettered."""
+    # No translator or cleaning model is even loaded.
+    config["translator"]["translator"] = "none"
+    config["inpainter"]["inpainter"] = "none"
+
+    async def stop(self, cfg, ctx):
+        regions = list(ctx.text_regions or [])
+        for region in regions:
+            region.mangalate_sent = str(region.text)
+        ctx.mangalate_read = regions
+        # No regions left: the engine returns the page unchanged, as for a page without text.
+        return []
+    MangaTranslator._run_text_translation = stop
+
+
 def provider_events():
     """Which AI failed on the last page and why (no text, keys or provider bodies)."""
     from engine_compat import provider_pool
@@ -162,6 +181,8 @@ async def run(args):
     output.mkdir(parents=True, exist_ok=True)
     pages = unpack_pages(args.input, output / "input")
     config = profile_config(args.profile, {"translator": {"target_lang": args.target}}, args.speed)
+    if args.ocr_only:
+        stop_after_reading(MangaTranslator, config)
     # Whole-word wrapping avoids inappropriate English syllabification in PT-BR.
     config["render"]["no_hyphenation"] = True
     glossary = []
@@ -212,8 +233,13 @@ async def run(args):
             set_page_rows(strip.top, strip.bottom)
             set_art_mode(args.art_text)
             ctx = await translate_with_patience(translator, strip.image, Config(**config))
-            result = finish(strip, ctx.result, getattr(ctx, "text_regions", None) if strip.stitched else None,
-                            seam_cache, salt)
+            if args.ocr_only:
+                # The regions read, as the translation would have got them; the page stays as it is.
+                ctx.text_regions = list(getattr(ctx, "mangalate_read", None) or [])
+                result = original
+            else:
+                result = finish(strip, ctx.result, getattr(ctx, "text_regions", None) if strip.stitched else None,
+                                seam_cache, salt)
             entry["seams"] = {"above": strip.above is not None, "below": strip.below is not None}
             entry["seconds"] = round(time.monotonic() - started, 1)
             from speed import summary
@@ -249,7 +275,7 @@ async def run(args):
             if provider_events():
                 entry["provider_events"] = provider_events()
             terms = take_learned_terms()
-            if args.profile == "byok":
+            if args.profile == "byok" and not args.ocr_only:
                 added = remember(memory, {"obra": work_name, "capitulo": chapter_name, "pagina": index},
                                  getattr(ctx, "text_regions", None), terms)
                 if added:
@@ -329,4 +355,6 @@ if __name__ == "__main__":
                         help="Encaixa o texto na caixa do original, como na 0.5.3, para comparar com o ajuste ao balão")
     parser.add_argument("--legacy", action="store_true",
                         help="Usa a limpeza e o espaçamento da 0.5.2, para comparar antes/depois")
+    parser.add_argument("--ocr-only", action="store_true",
+                        help="Para depois do OCR (sem IA, limpeza nem desenho), para medir a leitura com avaliacao.py ocr")
     asyncio.run(run(parser.parse_args()))

@@ -2077,6 +2077,81 @@ class LostLineTest(unittest.TestCase):
             self.assertEqual(len(boxes), 1, repaired)
             self.assertGreaterEqual(boxes[0][2], 100 + w - 2, boxes)      # the end of the word is in
 
+    def test_a_line_boxed_again_with_its_glow_is_one_line(self):
+        # Corpus round (system windows with glowing letters): a second box of the line, wider and
+        # a third taller for the glow under the letters, overlapped the first less than SAME_BOX,
+        # and every line of the window was read twice ("CLOSE CALL. CLOSE CALL,").
+        mask = np.zeros((300, 400), np.uint8)
+        cv2.putText(mask, "CLOSE CALL", (100, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.9, 255, 2)
+        (w, h), _ = cv2.getTextSize("CLOSE CALL", cv2.FONT_HERSHEY_SIMPLEX, 0.9, 2)
+        mask[124:131, 96:104 + w] = 255                                   # the glow under the letters
+        lines = [(20, 20, 380, 44), (20, 240, 380, 264)]
+        tight, glow = (100, 120 - h - 2, 100 + w, 123), (94, 120 - h - 4, 106 + w, 132)
+        for order in ([tight, glow], [glow, tight]):
+            repaired, _ = repair_lines(mask, lines + order)
+            boxes = [b for b, _ in repaired if 60 < b[1] < 200]
+            self.assertEqual(len(boxes), 1, repaired)
+            self.assertLessEqual(boxes[0][0], 100, boxes)                 # the whole line is in
+            self.assertGreaterEqual(boxes[0][2], 100 + w, boxes)
+
+    def test_a_word_boxed_again_inside_its_line_is_one_line(self):
+        # Corpus round: the box of the last word lay inside the box of its whole line, a little
+        # lower, and the word was read twice.
+        self.assertTrue(quality._same_box((100, 100, 244, 123), (182, 107, 238, 124)))
+        # Two words side by side on a row are not one inside the other.
+        self.assertFalse(quality._same_box((100, 100, 174, 123), (182, 100, 243, 123)))
+
+    def test_two_lines_of_a_slanted_note_stay_two(self):
+        # The neighbour: two lines of a hand-lettered note, the second lower down a slant, share
+        # most of the shorter one's rows (0.81) and are still two lines: the shorter lies 0.79
+        # inside the other, which it covers only 0.39 of.
+        self.assertFalse(quality._same_box((100, 110, 220, 180), (98, 100, 174, 154)))
+
+    def test_the_lines_of_a_tilted_paragraph_stay_apart(self):
+        # The neighbour, found in review: the upright boxes of the lines of a paragraph written at
+        # a slant lie over each other as much as a line and its glow, and the three became one box
+        # (one line read, two lost).  Tilted lines are weighed by their tilted quads.
+        for angle, width, size in ((15, 400, 0.7), (20, 400, 0.7), (25, 250, 0.7), (30, 250, 1.0)):
+            mask = np.zeros((700, 700), np.uint8)
+            boxes, quads = [], {}
+            turn = cv2.getRotationMatrix2D((150, 300), angle, 1.0)
+            for k in range(3):
+                layer = np.zeros_like(mask)
+                base = 300 + k * round(29 * size)
+                cv2.putText(layer, "MMMMMMMMMMMMMMMMMMMM", (150, base), cv2.FONT_HERSHEY_SIMPLEX, size, 255, 2)
+                layer[:, 150 + width:] = 0
+                layer = cv2.warpAffine(layer, turn, (700, 700), flags=cv2.INTER_NEAREST)
+                ys, xs = np.nonzero(layer)
+                boxes.append((int(xs.min()) - 1, int(ys.min()) - 1, int(xs.max()) + 2, int(ys.max()) + 2))
+                top = base - round(22 * size) - 2
+                corners = np.array([[148, top, 1], [152 + width, top, 1], [152 + width, base + 3, 1], [148, base + 3, 1]])
+                quads[k] = (corners @ turn.T).tolist()
+                mask |= layer
+            with self.subTest(angle=angle):
+                repaired, changes = repair_lines(mask, boxes, tilted=quads)
+                self.assertFalse([c for c in changes if c[0] == "same"], changes)
+                self.assertGreaterEqual(len(repaired), 3, repaired)
+
+    def test_the_pieces_of_one_tilted_box_are_weighed_as_boxes(self):
+        # Corpus round: a slanted sound effect boxed by one tilted quad was cut in two pieces; both
+        # took the quad, were one line, and the level union went to the drawing, left in English.
+        quad = [(156, 100), (219, 125), (210, 148), (146, 123)]
+        pieces = [((153, 106, 193, 135), 0), ((177, 118, 219, 147), 0)]
+        self.assertEqual(quality._join_same_lines(pieces, {0: quad}, []), pieces)
+        # A level box over the same word from another detector is weighed by the quad: one word.
+        joined = quality._join_same_lines([((146, 100, 219, 148), 0), ((150, 104, 214, 143), 1)], {0: quad}, [])
+        self.assertEqual(len(joined), 1)
+
+    def test_a_tilted_word_boxed_again_is_one_word(self):
+        # The other side: a short word whose detector quad came out tilted, boxed again level a
+        # little lower by the second detector, is still one word read once.
+        mask = np.zeros((300, 400), np.uint8)
+        cv2.putText(mask, "WERE", (150, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.6, 255, 2)
+        lines = [(20, 20, 380, 44), (20, 240, 380, 264)]
+        quad = [(157, 98), (211, 104), (209, 123), (155, 117)]                # tilted about 6 degrees
+        repaired, _ = repair_lines(mask, lines + [(155, 98, 211, 123), (150, 104, 206, 121)], tilted={2: quad})
+        self.assertEqual(len([b for b, _ in repaired if 60 < b[1] < 200]), 1, repaired)
+
     def test_punctuation_beside_the_word_on_its_row_is_its_end(self):
         # "WHAT" and "?!" in two boxes on one row: the engine used to join them.
         self.assertEqual(quality.punctuation_owners([(100, 50, 160, 70), (164, 50, 180, 70)], ["WHAT", "?!"]), {1: 0})
@@ -2157,6 +2232,147 @@ class LostLineTest(unittest.TestCase):
         self.assertEqual(long.text, "NOW TAKE")
 
 
+class OcrAlternativesTest(unittest.TestCase):
+    """The 48px OCR's alternative readings of a line (engine_compat.better_reading).
+
+    Corpus round (pb-limpo p5): a word read with one letter off ("IROM" for "IRON") was
+    translated as a name; the OCR's own beam search had the right word as its second reading.
+    """
+
+    def test_words_the_list_does_not_know(self):
+        from quality import unknown_words
+        self.assertEqual(unknown_words("THE DOOR IS MADE OF IROM!"), ["IROM"])
+        self.assertEqual(unknown_words("I'M 3RD... 500 YEN, 108CM, 20%! DON'T GO, A- O (HEY)"), [])
+        self.assertEqual(unknown_words("J0B... SHE'S PUTON"), ["J0B", "PUTON"])
+        self.assertEqual(unknown_words("VELMORA'S ANNA"), ["VELMORA'S"])   # a name the list lacks
+        self.assertEqual(unknown_words("ANYWAY(,"), ["ANYWAY("])          # a letter read as a bracket
+
+    def test_takes_the_reading_with_fewer_unknown_words_within_the_margin(self):
+        from engine_compat import better_reading, OCR_CHOICE_MARGIN
+        found = [("THE DOOR IS MADE OF IROM!", [], -0.4), ("THE DOOR IS MADE OF IRON!", [], -1.1)]
+        self.assertEqual(better_reading(found[0][0], found), 1)
+        unlikely = [found[0], (found[1][0], [], -0.4 - OCR_CHOICE_MARGIN - 0.1)]
+        self.assertIsNone(better_reading(found[0][0], unlikely))
+
+    def test_a_name_every_reading_shares_stays(self):
+        from engine_compat import better_reading
+        names = [("VELMORA TOKANE", [], -0.2), ("VELMORA TOKANE.", [], -0.9), ("VELMORA TOKAN3", [], -1.5)]
+        self.assertIsNone(better_reading("VELMORA TOKANE", names))
+        # ...while another word of the same line is fixed.
+        line = [("VELMORA'S DISCIPLNE", [], -0.3), ("VELMORA'S DISCIPLINE", [], -0.8)]
+        self.assertEqual(better_reading(line[0][0], line), 1)
+
+    def test_a_reading_of_known_words_is_kept(self):
+        from engine_compat import better_reading
+        self.assertIsNone(better_reading("WHAT KIND", [("WHAT KING", [], -0.1), ("WHAT KIND", [], -0.3)]))
+        self.assertIsNone(better_reading("FIME", []))
+
+    def test_numbers_and_lone_letters_count_neither_way(self):
+        from engine_compat import better_reading
+        # A sound effect read as a number, or a stray mark read as "I", is no better a reading.
+        self.assertIsNone(better_reading("GK", [("GK", [], -0.1), ("6K", [], -1.0)]))
+        self.assertIsNone(better_reading("BWAH-", [("BWAH-", [], -0.1), ("BWAH I", [], -1.0)]))
+        self.assertIsNone(better_reading("ANYWAYS,", [("ANYWAYS,", [], -0.1), ("ANYWAY(,", [], -0.9)]))
+        # A word still wins beside them.
+        found = [("ROOM 2O1, I THIMK", [], -0.2), ("ROOM 2O1, I THINK", [], -0.7)]
+        self.assertEqual(better_reading(found[0][0], found), 1)
+
+    def test_a_short_reading_stays(self):
+        from engine_compat import better_reading
+        # A stroke of the drawing read as one or two marks could come back a word.
+        self.assertIsNone(better_reading("m", [("m", [], -0.1), ("IT", [], -1.0)]))
+        self.assertIsNone(better_reading("/T", [("/T", [], -0.1), ("IT", [], -1.0)]))
+        self.assertEqual(better_reading("BU7", [("BU7", [], -0.1), ("BUT", [], -1.0)]), 1)
+
+    def test_only_the_first_reading_of_the_lines_chooses(self):
+        import contextlib
+        import types
+        from unittest import mock
+        import engine_compat
+
+        class Batch(list):
+            device = "cpu"
+        fake_torch = types.ModuleType("torch")
+        fake_torch.no_grad = contextlib.nullcontext
+        fake_torch.tensor = lambda data, device=None: list(data)
+        model = types.SimpleNamespace(dictionary=["<PAD>", "<S>", "</S>", "<SP>", "F", "I", "M", "E", "N"])
+        engine = [([4, 5, 6, 7, 2], 0.9, "fg", "bg", "fi", "bi")]          # "FIME"
+        calls = []
+
+        def alternatives(model, img, width, start_tok, end_tok, max_len):
+            calls.append(width)
+            return None, None, [("FIME", [4, 5, 6, 7, 2], -0.1), ("FINE", [4, 5, 8, 7, 2], -0.6)]
+        wrapped = engine_compat.choose_readings(lambda *args: list(engine))
+        with mock.patch.dict(sys.modules, {"torch": fake_torch}), \
+                mock.patch.object(engine_compat, "ocr_alternatives", alternatives), \
+                mock.patch.object(engine_compat, "_reading_colours", lambda *args: ("f", "b", "fi", "bi")):
+            self.assertEqual(wrapped(model, Batch([None]), [10]), engine)   # read again: as the engine read it
+            self.assertEqual(calls, [])
+            token = engine_compat._OCR_CHOOSING.set(True)
+            try:
+                (ids, prob, *_colours), = wrapped(model, Batch([None]), [10])
+            finally:
+                engine_compat._OCR_CHOOSING.reset(token)
+        self.assertEqual(([int(v) for v in ids], prob), ([4, 5, 8, 7, 2], 0.9))  # "FINE", the engine's confidence
+
+    def test_a_word_broken_across_lines_is_not_completed(self):
+        from engine_compat import better_reading
+        from quality import unknown_words
+        # "HORRI-" goes on in the next line ("-BLE"): no list knows the piece, and a short word
+        # put in its place would turn into another word (or a name) in the translation.
+        self.assertEqual(unknown_words("IT WAS HORRI- -BLE?"), [])
+        self.assertIsNone(better_reading("IT WAS HORRI-", [("IT WAS HORRI-", [], -0.2), ("IT WAS HORRID", [], -2.6)]))
+        # Beside another word that is fixed, the piece stays as read.
+        found = [("TIIE DOOR WAS HORRI-", [], -0.2), ("THE DOOR WAS HORRID", [], -0.6), ("THE DOOR WAS HORRI-", [], -1.0)]
+        self.assertEqual(better_reading(found[0][0], found), 2)
+
+    def test_how_a_character_speaks_stays(self):
+        from engine_compat import better_reading
+        from quality import ocr_words, unknown_words
+        # A stutter, a stretched shout and an honorific are no list's words, and the nearest word
+        # of the list would lose them ("B-BUT" -> "BUT", "NOOOO" -> "NO", "SENPAI" -> "SEN PAI").
+        self.assertEqual(unknown_words("B-BUT WH-WHAT... NOOOO! HYUNG, SENPAI, KAI-KUN"), [])
+        self.assertIsNone(better_reading("NOOOO!", [("NOOOO!", [], -0.1), ("NO!", [], -1.0)]))
+        found = [("B-BUT SENPAI, TIIS", [], -0.2), ("BUT SEN PAI, THIS", [], -0.6), ("B-BUT SENPAI, THIS", [], -0.9)]
+        self.assertEqual(better_reading(found[0][0], found), 2)
+        self.assertIsNone(better_reading(found[0][0], found[:2]))
+        # A word of the list said twice is still a word, and three I's or L's are as often strokes.
+        self.assertEqual(ocr_words("BYE-BYE"), [("BYE-BYE", True)])
+        self.assertEqual(unknown_words("TIIIS"), ["TIIIS"])
+
+    def test_numbers_stay_as_read(self):
+        from engine_compat import better_reading
+        # A number of two or more figures counts neither way, so the choice never changes it:
+        # "21" -> "2" would change the number in the translation.
+        found = [("ROOM 21 IS FIME", [], -0.2), ("ROOM 2 IS FINE", [], -0.6), ("ROOM 21 IS FINE", [], -1.0)]
+        self.assertEqual(better_reading(found[0][0], found), 2)
+        # A lone figure is as often a letter ("1" for "I").
+        found = [("1 THIMK SO", [], -0.2), ("I THINK SO", [], -0.9)]
+        self.assertEqual(better_reading(found[0][0], found), 1)
+
+    def test_a_line_in_capitals_takes_no_small_letter(self):
+        from engine_compat import better_reading
+        # An "l" for an "I" is the OCR mistaking a shape: the capitals of the speech stay.
+        self.assertIsNone(better_reading("FAII", [("FAII", [], -0.1), ("FAIl", [], -2.8), ("fail", [], -4.3)]))
+        # A line already read with small letters may take one.
+        self.assertEqual(better_reading("WELL, fiME", [("WELL, fiME", [], -1.2), ("WELL, finE", [], -1.7)]), 1)
+
+    def test_the_likelier_of_equally_good_readings_wins(self):
+        from engine_compat import better_reading
+        found = [("FIME AND IROM", [], -0.1), ("FINE AND IROM", [], -0.5), ("FIME AND IRON", [], -0.6),
+                 ("FINE AND IRON", [], -0.9)]
+        self.assertEqual(better_reading(found[0][0], found), 3)
+        self.assertEqual(better_reading(found[0][0], found[:3]), 1)
+
+    def test_known_readings_leave_the_engine_search_untouched(self):
+        from types import SimpleNamespace
+        from engine_compat import choose_readings
+        engine = [([4, 5, 2], 0.9, "fg", "bg", "fi", "bi")]
+        wrapped = choose_readings(lambda *args: list(engine))
+        model = SimpleNamespace(dictionary=["<PAD>", "<S>", "</S>", "<SP>", "H", "I"])
+        self.assertEqual(wrapped(model, None, [10]), engine)
+
+
 class OcrRescueTest(unittest.TestCase):
     """A line dropped by the OCR threshold inside a paragraph is read again (TBATE 236 p6)."""
 
@@ -2171,9 +2387,11 @@ class OcrRescueTest(unittest.TestCase):
         from engine_compat import rescue_ocr, RESCUE_PROB
         seen = {}
         async def dispatch(name, image, textlines, config, device, verbose):
+            import engine_compat
             seen["prob"], seen["count"] = config.prob, len(textlines)
+            seen["choosing"] = engine_compat._OCR_CHOOSING.get()
             for line in textlines:
-                line.text, line.prob = reading, 0.08
+                line.text, line.prob = reading(line) if callable(reading) else reading, 0.08
             return list(textlines)
         module = types.ModuleType("manga_translator.ocr")
         module.dispatch = dispatch
@@ -2204,6 +2422,16 @@ class OcrRescueTest(unittest.TestCase):
         self.assertEqual(len(result), 4)
         self.assertEqual(len(ctx.mangalate_ocr_rescued), 1)
 
+    def test_a_dropped_line_read_again_chooses_its_reading(self):
+        # Corpus round: a doubtful line ("fiME") passed the threshold in one batch and the reading
+        # was chosen ("finE"); in another batch it was dropped, read again here and kept "fiME".
+        # Read again, it is still the line's first reading and chooses like one.
+        import engine_compat
+        lines = [self.Line((100, 40 + i * 34, 300, 68 + i * 34)) for i in range(4)]
+        _, seen, _ = self.run_ocr(lines, [lines[2]])
+        self.assertTrue(seen["choosing"])
+        self.assertFalse(engine_compat._OCR_CHOOSING.get())           # and only while it is read
+
     def test_drawn_symbol_read_as_one_letter_repeated_is_not_rescued(self):
         # One Piece 1161 p16: an anger vein and a broken heart under the last line of a
         # bubble were read again as "JJJJ", erased, and "Jjjj" was written at the end of the speech.
@@ -2223,10 +2451,51 @@ class OcrRescueTest(unittest.TestCase):
         self.assertEqual(ctx.mangalate_drawn, [])
 
     def test_lonely_dropped_line_is_left_alone(self):
+        # Read again, it is no English text: a drawing or a mark the detector took for a line.
         lines = [self.Line((100, 40, 300, 68)), self.Line((100, 600, 300, 628))]
-        result, seen, _ = self.run_ocr(lines, [lines[1]])
-        self.assertEqual(seen, {})
-        self.assertEqual(len(result), 1)
+        for reading in ("MUSTVE MAL-", "GAAA", "XKQT ZZV", "OK"):
+            result, _, ctx = self.run_ocr(lines, [lines[1]], reading=reading)
+            self.assertEqual(len(result), 1, reading)
+            self.assertFalse(getattr(ctx, "mangalate_ocr_rescued", []), reading)
+
+    def test_lonely_dropped_lines_that_read_as_english_text_are_kept(self):
+        # A translator's note in lower-case italics under a panel, far from any speech, read
+        # under the OCR's bar: kept when it reads as English text, with the line beside it.
+        lines = [self.Line((100, 40, 300, 68)), self.Line((100, 600, 500, 622)), self.Line((100, 626, 460, 648))]
+        result, _, ctx = self.run_ocr(lines, lines[1:], reading="*“Kiri” is the old word for mist, and a name for a blade.")
+        self.assertEqual(len(result), 3)
+        self.assertEqual(len(ctx.mangalate_ocr_rescued), 2)
+
+    def test_a_chain_of_dropped_lines_from_a_kept_line_is_read_as_before(self):
+        # Three dropped lines under a kept one, half a line apart: the third is too far from the
+        # kept line to be read beside it, but is reached through the second, and the last one
+        # ("WORLD.") through the third.  Taken first as lines alone, the third read as English and
+        # the last, held to that, stayed unread and kept the whole caption in English.
+        lines = [self.Line((100, 40 + i * 42, 300, 68 + i * 42)) for i in range(4)]
+        reading = lambda line: "WORLD." if line is lines[3] else "the old word for mist and blade"
+        result, _, ctx = self.run_ocr(lines, lines[1:], reading=reading)
+        self.assertEqual(len(result), 4)
+        self.assertEqual(len(ctx.mangalate_ocr_rescued), 3)
+        self.assertEqual(ctx.mangalate_unread, [])
+
+    def test_a_line_beside_only_a_lonely_english_line_must_read_as_english_too(self):
+        # The handle over a post ("@AAAXX" read "GAAA") beside its text: kept through the text
+        # line, it went to the AI as a word.  It stays out, unread.
+        lines = [self.Line((100, 40, 300, 68)), self.Line((100, 600, 160, 616)), self.Line((100, 620, 500, 642))]
+        note = "*“Kiri” is the old word for mist, and a name for a blade."
+        result, _, ctx = self.run_ocr(lines, lines[1:], reading=lambda line: "GAAA" if line is lines[1] else note)
+        self.assertEqual(len(result), 2)
+        self.assertEqual(len(ctx.mangalate_ocr_rescued), 1)
+        self.assertEqual([list(b) for b in ctx.mangalate_unread], [[100, 600, 160, 616]])
+
+    def test_english_line(self):
+        from quality_words import english_line
+        self.assertTrue(english_line("*“Kiri”is the old word for mist, and a name for,a blade"))
+        self.assertTrue(english_line("“Kiri”means“mist,”the old word"))          # quotes glued between words
+        self.assertTrue(english_line("I'm thinking of the 2nd year or the lst one."))
+        for text in ("", "GAAA", "DTHEDDJ", "CH", "ン", "HAVE", "MDDLE", "BVT YOVR FAVOVRITE KoToBVKI ABOVT",
+                     "the old XKQT ZZVR BRRT", "IN IN IN", "AN IN ON", "III III III", "ON ON ON ON"):
+            self.assertFalse(english_line(text), text)
 
     def test_last_two_dropped_lines_are_both_read_again(self):
         # Webtoon in a narrow condensed font: the last two lines of a caption were dropped; the
